@@ -4,14 +4,14 @@
     completa de "La Generacion Dorada" en AWS usando CloudFormation y S3.
 
 .DESCRIPTION
-    Despliega en orden estricto de dependencias:
+    Despliega en orden estricto de dependencias (sin acoplamiento circular):
     1. Red Base (network.yaml)                -> Stack: red-generacion-dorada
     2. Seguridad y NAT (security-nat.yaml)    -> Stack: seguridad-nat-generacion-dorada
     3. Almacenamiento S3 (storage.yaml)       -> Stack: storage-generacion-dorada
     4. Subida de setup-server.ps1 y el ZIP de Apache al Bucket S3 de Bootstrap
     5. Base de Datos RDS (database.yaml)      -> Stack: bd-generacion-dorada
-    6. Computo EC2 Windows (compute.yaml)     -> Stack: computo-generacion-dorada
-    7. Balanceador ALB (loadbalancer.yaml)    -> Stack: balanceador-generacion-dorada
+    6. Balanceador ALB (loadbalancer.yaml)    -> Stack: balanceador-generacion-dorada
+    7. Computo EC2 Windows (compute.yaml)     -> Stack: computo-generacion-dorada
 #>
 
 $ErrorActionPreference = "Stop"
@@ -104,9 +104,22 @@ if ($LASTEXITCODE -ne 0) { throw "Fallo el despliegue de bd-generacion-dorada." 
 Write-Host " -> Stack 'bd-generacion-dorada' listo." -ForegroundColor Green
 
 # ---------------------------------------------------------------------
-# 6. DESPLEGAR STACK DE COMPUTO (Instancia EC2 Windows Server + UserData)
+# 6. DESPLEGAR STACK DEL APPLICATION LOAD BALANCER (ALB + Target Group)
+# Se despliega ANTES de Computo para exportar 'balanceador-generacion-dorada-TargetGroupArn'
 # ---------------------------------------------------------------------
-Write-Host "`n[6/7] Desplegando Stack de Computo EC2 (computo-generacion-dorada)..." -ForegroundColor Yellow
+Write-Host "`n[6/7] Desplegando Stack de Balanceador de Carga (balanceador-generacion-dorada)..." -ForegroundColor Yellow
+aws cloudformation deploy `
+    --template-file "$InfraDir\loadbalancer.yaml" `
+    --stack-name "balanceador-generacion-dorada" `
+    --region $Region `
+    --no-fail-on-empty-changeset
+if ($LASTEXITCODE -ne 0) { throw "Fallo el despliegue de balanceador-generacion-dorada." }
+Write-Host " -> Stack 'balanceador-generacion-dorada' listo." -ForegroundColor Green
+
+# ---------------------------------------------------------------------
+# 7. DESPLEGAR STACK DE COMPUTO (Instancia EC2 Windows Server + UserData)
+# ---------------------------------------------------------------------
+Write-Host "`n[7/7] Desplegando Stack de Computo EC2 (computo-generacion-dorada)..." -ForegroundColor Yellow
 aws cloudformation deploy `
     --template-file "$InfraDir\compute.yaml" `
     --stack-name "computo-generacion-dorada" `
@@ -115,17 +128,23 @@ aws cloudformation deploy `
 if ($LASTEXITCODE -ne 0) { throw "Fallo el despliegue de computo-generacion-dorada." }
 Write-Host " -> Stack 'computo-generacion-dorada' listo." -ForegroundColor Green
 
-# ---------------------------------------------------------------------
-# 7. DESPLEGAR STACK DEL APPLICATION LOAD BALANCER (ALB + Target Group)
-# ---------------------------------------------------------------------
-Write-Host "`n[7/7] Desplegando Stack de Balanceador de Carga (balanceador-generacion-dorada)..." -ForegroundColor Yellow
-aws cloudformation deploy `
-    --template-file "$InfraDir\loadbalancer.yaml" `
+# Registrar inmediatamente la instancia EC2 en el Target Group del ALB (puerto 80)
+$TargetGroupArn = (aws cloudformation describe-stacks `
     --stack-name "balanceador-generacion-dorada" `
-    --region $Region `
-    --no-fail-on-empty-changeset
-if ($LASTEXITCODE -ne 0) { throw "Fallo el despliegue de balanceador-generacion-dorada." }
-Write-Host " -> Stack 'balanceador-generacion-dorada' listo." -ForegroundColor Green
+    --query "Stacks[0].Outputs[?OutputKey=='AppTargetGroupArn'].OutputValue" `
+    --output text `
+    --region $Region)
+
+$InstanceId = (aws cloudformation describe-stacks `
+    --stack-name "computo-generacion-dorada" `
+    --query "Stacks[0].Outputs[?OutputKey=='InstanceId'].OutputValue" `
+    --output text `
+    --region $Region)
+
+if (-not [string]::IsNullOrWhiteSpace($TargetGroupArn) -and -not [string]::IsNullOrWhiteSpace($InstanceId)) {
+    aws elbv2 register-targets --target-group-arn $TargetGroupArn --targets Id=$InstanceId,Port=80 --region $Region
+    Write-Host " -> Instancia EC2 ($InstanceId) registrada en el Target Group (Puerto 80)." -ForegroundColor Green
+}
 
 # Obtener el DNS publico del ALB para mostrarlo en consola
 $AlbDns = (aws cloudformation describe-stacks `

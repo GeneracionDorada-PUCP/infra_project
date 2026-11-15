@@ -1,21 +1,21 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >
-  Infraestructura de Balanceo de Carga (Application Load Balancer, Target Group,
-  Registro de Instancia EC2 y Listener HTTP 80) para La Generacion Dorada.
+  Infraestructura de Balanceo de Carga desacoplada (Application Load Balancer, Target Group
+  y Listener HTTP 80) para La Generacion Dorada.
 
 # =====================================================================
 # RECURSOS (Resources)
-# Consume la VPC y subredes publicas de 'red-generacion-dorada',
-# el Security Group del ALB de 'seguridad-nat-generacion-dorada' y
-# el InstanceId de 'computo-generacion-dorada'.
+# Consume unicamente la VPC y subredes publicas de 'red-generacion-dorada'
+# y el Security Group del ALB de 'seguridad-nat-generacion-dorada'.
+# No depende de la instancia EC2 para evitar acoplamiento circular.
 # =====================================================================
 Resources:
 
   # -------------------------------------------------------------------
-  # 1. TARGET GROUP Y REGISTRO DE INSTANCIA (tg-app-srv)
-  # En CloudFormation, el "Target Group Attachment" se define directamente
-  # dentro de la propiedad 'Targets' del recurso TargetGroup, registrando
-  # la instancia EC2 (app-srv-01) en el puerto 80.
+  # 1. TARGET GROUP DESACOPLADO (tg-app-srv)
+  # Se crea vacio (sin propiedad 'Targets') para que las instancias EC2
+  # puedan crearse, actualizarse o reemplazarse libremente y registrarse
+  # dinamicamente en el puerto 80.
   # -------------------------------------------------------------------
   AppTargetGroup:
     Type: AWS::ElasticLoadBalancingV2::TargetGroup
@@ -30,9 +30,6 @@ Resources:
       HealthCheckPath: /
       Matcher:
         HttpCode: "200-399"
-      Targets:
-        - Id: !ImportValue computo-generacion-dorada-InstanceId
-          Port: 80
       Tags:
         - Key: Name
           Value: tg-app-srv
@@ -75,10 +72,16 @@ Resources:
 
 # =====================================================================
 # SALIDAS (Outputs)
-# Exporta el DNS publico y la URL del Application Load Balancer para
-# acceder al portal web y configurar el webhook de Stripe.
+# Exporta el ARN del Target Group (para que Computo se registre en el)
+# y el DNS publico del Application Load Balancer.
 # =====================================================================
 Outputs:
+  AppTargetGroupArn:
+    Description: ARN del Target Group para el registro dinamico de instancias EC2
+    Value: !Ref AppTargetGroup
+    Export:
+      Name: !Sub "${AWS::StackName}-TargetGroupArn"
+
   ALBDNSName:
     Description: Nombre DNS publico del Application Load Balancer
     Value: !GetAtt ApplicationLoadBalancer.DNSName
