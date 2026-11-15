@@ -8,7 +8,7 @@
     1. Red Base (network.yaml)             -> Stack: red-generacion-dorada
     2. Seguridad y NAT (security-nat.yaml) -> Stack: seguridad-nat-generacion-dorada
     3. Almacenamiento S3 (storage.yaml)    -> Stack: storage-generacion-dorada
-    4. Subida de setup-server.ps1 al Bucket S3 de Bootstrap
+    4. Subida de setup-server.ps1 y el ZIP de Apache al Bucket S3 de Bootstrap
     5. Base de Datos RDS (database.yaml)   -> Stack: bd-generacion-dorada
     6. Computo EC2 Windows (compute.yaml)  -> Stack: computo-generacion-dorada
 #>
@@ -77,13 +77,18 @@ if ($LASTEXITCODE -ne 0) { throw "Fallo el despliegue de storage-generacion-dora
 Write-Host " -> Stack 'storage-generacion-dorada' listo." -ForegroundColor Green
 
 # ---------------------------------------------------------------------
-# 4. SUBIR EL SCRIPT setup-server.ps1 AL BUCKET S3 ANTES DE CREAR LA EC2
+# 4. SUBIR setup-server.ps1 Y EL ZIP DE APACHE AL BUCKET S3 ANTES DE LA EC2
 # ---------------------------------------------------------------------
 $BucketName = "infra-generacion-dorada-$AccountId"
-Write-Host "`n[4/6] Subiendo 'setup-server.ps1' al bucket s3://$BucketName/ ..." -ForegroundColor Yellow
+Write-Host "`n[4/6] Subiendo script y artefactos al bucket s3://$BucketName/ ..." -ForegroundColor Yellow
+
 aws s3 cp "$InfraDir\setup-server.ps1" "s3://$BucketName/setup-server.ps1" --region $Region
 if ($LASTEXITCODE -ne 0) { throw "Fallo la subida de setup-server.ps1 al bucket S3." }
 Write-Host " -> Script 'setup-server.ps1' cargado exitosamente en S3." -ForegroundColor Green
+
+aws s3 cp "$InfraDir\httpd-2.4.66-251206-Win64-VS17.zip" "s3://$BucketName/artifacts/httpd-2.4.66-251206-Win64-VS17.zip" --region $Region
+if ($LASTEXITCODE -ne 0) { throw "Fallo la subida de httpd-2.4.66-251206-Win64-VS17.zip al bucket S3." }
+Write-Host " -> Artefacto 'httpd-2.4.66-251206-Win64-VS17.zip' cargado exitosamente en S3." -ForegroundColor Green
 
 # ---------------------------------------------------------------------
 # 5. DESPLEGAR STACK DE BASE DE DATOS (Amazon RDS PostgreSQL)

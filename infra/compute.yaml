@@ -38,7 +38,8 @@ Resources:
             VolumeType: gp3
             DeleteOnTermination: true
       # Script Bootstrap ligero (< 1 KB) codificado en Base64:
-      # Instala AWS CLI v2, descarga setup-server.ps1 desde S3 y lo ejecuta registrando todo en C:\userdata.log
+      # Instala AWS CLI v2, descarga setup-server.ps1 desde S3 y lo ejecuta
+      # capturando los logs en C:\userdata.log y C:\setup-server.log
       UserData:
         Fn::Base64: !Sub
           - |
@@ -53,9 +54,9 @@ Resources:
             Start-Process msiexec.exe -ArgumentList "/i `"$Msi`" /qn /norestart" -Wait
             $env:Path += ";C:\Program Files\Amazon\AWSCLIV2"
 
-            # 2. Descargar setup-server.ps1 desde el Bucket S3 y ejecutarlo
+            # 2. Descargar setup-server.ps1 desde el Bucket S3 y ejecutarlo pasando -BucketName
             aws s3 cp "s3://${BucketName}/setup-server.ps1" "C:\setup-server.ps1"
-            powershell.exe -ExecutionPolicy Bypass -File "C:\setup-server.ps1"
+            powershell.exe -ExecutionPolicy Bypass -File "C:\setup-server.ps1" -BucketName "${BucketName}" *>&1 | Tee-Object -FilePath "C:\setup-server.log" -Append
 
             Stop-Transcript
             </powershell>

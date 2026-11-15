@@ -9,11 +9,16 @@
     1. Creacion de la estructura de directorios (C:\apps\backend, C:\Apache24\htdocs, C:\nssm).
     2. Instalacion silenciosa de Node.js 24 LTS (x64).
     3. Instalacion de prerrequisito Visual C++ Redistributable x64 (requerido por Apache Lounge).
-    4. Descarga, extraccion, configuracion (mod_rewrite, mod_proxy, SPA y /api) e instalacion
+    4. Descarga desde S3, extraccion, configuracion (mod_rewrite, mod_proxy, SPA y /api) e instalacion
        como servicio de Apache HTTP Server 2.4.
     5. Descarga de NSSM y registro del servicio de Windows 'NodeBackend' con redireccion de logs
        a C:\apps\backend\app.log.
 #>
+
+param(
+    [Parameter(Mandatory = $true)]
+    [string]$BucketName
+)
 
 $ErrorActionPreference = "Stop"
 # Desactivar la barra de progreso acelera drasticamente Invoke-WebRequest en Windows Server
@@ -23,6 +28,7 @@ $ProgressPreference = "SilentlyContinue"
 
 Write-Host "=================================================================" -ForegroundColor Cyan
 Write-Host " INICIANDO CONFIGURACION AUTOMATIZADA DE APP-SRV-01 (WINDOWS)    " -ForegroundColor Cyan
+Write-Host " Bucket de Artefactos: $BucketName                               " -ForegroundColor Cyan
 Write-Host "=================================================================" -ForegroundColor Cyan
 
 # =====================================================================
@@ -93,20 +99,17 @@ Invoke-WebRequest -Uri "https://aka.ms/vs/17/release/vc_redist.x64.exe" -OutFile
 Start-Process -FilePath $VcRedistPath -ArgumentList "/install /quiet /norestart" -Wait -NoNewWindow
 Start-Sleep -Seconds 3
 
-# 2.2 Descargar el ZIP de Apache Lounge (win64 VS17)
+# 2.2 Descargar el ZIP de Apache directamente desde nuestro Bucket S3
+$ApacheS3Path  = "s3://$BucketName/artifacts/httpd-2.4.66-251206-Win64-VS17.zip"
 $ApacheZipPath = Join-Path $TempDir "apache24.zip"
-$BrowserAgent  = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 
-Write-Host " -> Obteniendo enlace oficial de Apache Lounge (win64 VS17)..."
-$DownloadPage = (Invoke-WebRequest -Uri "https://www.apachelounge.com/download/" -UserAgent $BrowserAgent -UseBasicParsing).Content
-if ($DownloadPage -match "(/download/VS17/binaries/httpd-2\.4\.\d+-\d+-win64-VS17\.zip)") {
-    $ApacheUrl = "https://www.apachelounge.com" + $Matches[1]
-} else {
-    throw "No se pudo detectar automaticamente el ZIP de Apache Lounge en la pagina de descargas."
+Write-Host " -> Descargando Apache desde S3: $ApacheS3Path ..."
+aws s3 cp $ApacheS3Path $ApacheZipPath
+
+if (-not (Test-Path $ApacheZipPath)) {
+    throw "Error critico: No se pudo descargar el archivo ZIP de Apache desde $ApacheS3Path."
 }
-
-Write-Host " -> Descargando Apache desde: $ApacheUrl"
-Invoke-WebRequest -Uri $ApacheUrl -OutFile $ApacheZipPath -UserAgent $BrowserAgent -UseBasicParsing
+Write-Host " -> Archivo ZIP de Apache descargado correctamente en $ApacheZipPath." -ForegroundColor Green
 
 # 2.3 Extraer en C:\ (el ZIP ya contiene la carpeta raiz 'Apache24')
 Write-Host " -> Extrayendo Apache en C:\Apache24..."
