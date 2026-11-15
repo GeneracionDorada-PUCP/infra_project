@@ -1,0 +1,73 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Infraestructura de Base de Datos (Amazon RDS for PostgreSQL y DB Subnet Group)
+  en subredes privadas para el Sistema de Informacion Web - La Generacion Dorada.
+
+# =====================================================================
+# RECURSOS (Resources)
+# Consume las subredes privadas de 'red-generacion-dorada' y el
+# Security Group de RDS del stack de seguridad anterior.
+# =====================================================================
+Resources:
+  # -------------------------------------------------------------------
+  # 1. DB SUBNET GROUP (Grupo de Subredes de Base de Datos)
+  # Agrupa las dos subredes privadas (us-east-1a y us-east-1b).
+  # AWS RDS exige al menos 2 Zonas de Disponibilidad en el Subnet Group
+  # incluso cuando el despliegue es Single-AZ.
+  # -------------------------------------------------------------------
+  DBSubnetGroup:
+    Type: AWS::RDS::DBSubnetGroup
+    Properties:
+      DBSubnetGroupName: db-subnet-group-generaciondorada
+      DBSubnetGroupDescription: Grupo de subredes privadas para la base de datos de La Generacion Dorada
+      SubnetIds:
+        - !ImportValue red-generacion-dorada-PrivateSubnet1Id
+        - !ImportValue red-generacion-dorada-PrivateSubnet2Id
+      Tags:
+        - Key: Name
+          Value: db-subnet-group-generaciondorada
+
+  # -------------------------------------------------------------------
+  # 2. INSTANCIA AMAZON RDS (PostgreSQL)
+  # Base de datos relacional aislada en subred privada (sin IP publica)
+  # y protegida por el Security Group que solo acepta trafico desde la EC2.
+  # -------------------------------------------------------------------
+  GeneracionDoradaDB:
+    Type: AWS::RDS::DBInstance
+    Properties:
+      DBInstanceIdentifier: db-generaciondorada-01
+      Engine: postgres
+      DBInstanceClass: db.t4g.micro
+      AllocatedStorage: 20
+      DBName: colegio_db
+      MasterUsername: postgres
+      # Nota: Contrasena en texto plano solo para entorno academico/pruebas.
+      # En produccion se debe integrar con AWS Secrets Manager.
+      MasterUserPassword: tugatitomiau123
+      MultiAZ: false
+      PubliclyAccessible: false
+      DBSubnetGroupName: !Ref DBSubnetGroup
+      VPCSecurityGroups:
+        # Nota: Reemplaza 'seguridad-generacion-dorada' si nombraste distinto al stack anterior
+        - !ImportValue seguridad-nat-generacion-dorada-RDSSecurityGroupId
+      Tags:
+        - Key: Name
+          Value: db-generaciondorada-01
+
+# =====================================================================
+# SALIDAS (Outputs)
+# Exporta la direccion (Host) y el puerto de la instancia RDS para que
+# el backend en la instancia EC2 pueda conectarse (ej. DATABASE_URL).
+# =====================================================================
+Outputs:
+  DBEndpointAddress:
+    Description: Direccion (Endpoint/Host) de la base de datos RDS PostgreSQL
+    Value: !GetAtt GeneracionDoradaDB.Endpoint.Address
+    Export:
+      Name: !Sub "${AWS::StackName}-DBEndpointAddress"
+
+  DBEndpointPort:
+    Description: Puerto de conexion de la base de datos RDS PostgreSQL (5432)
+    Value: !GetAtt GeneracionDoradaDB.Endpoint.Port
+    Export:
+      Name: !Sub "${AWS::StackName}-DBEndpointPort"

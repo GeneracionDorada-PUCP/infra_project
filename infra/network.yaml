@@ -1,0 +1,164 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: >
+  Infraestructura de red base (VPC, Subredes Publicas y Privadas, Internet Gateway y Tabla de Rutas)
+  para el Sistema de Informacion Web - La Generacion Dorada.
+
+# =====================================================================
+# RECURSOS (Resources)
+# Define los componentes de red que AWS aprovisionara.
+# =====================================================================
+Resources:
+
+  # -------------------------------------------------------------------
+  # 1. VPC (Virtual Private Cloud)
+  # Red virtual aislada con rango de IPs 10.0.0.0/16 (65,536 IPs).
+  # -------------------------------------------------------------------
+  GeneracionDoradaVPC:
+    Type: AWS::EC2::VPC
+    Properties:
+      CidrBlock: 10.0.0.0/16
+      EnableDnsSupport: true
+      EnableDnsHostnames: true
+      Tags:
+        - Key: Name
+          Value: vpc-generaciondorada
+
+  # -------------------------------------------------------------------
+  # 2. SUBREDES PUBLICAS (Para el Application Load Balancer y NAT Gateway)
+  # Tienen salida directa a Internet a traves del Internet Gateway.
+  # Se despliegan en 2 Zonas de Disponibilidad porque el ALB exige al menos 2 AZs.
+  # -------------------------------------------------------------------
+  PublicSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref GeneracionDoradaVPC
+      AvailabilityZone: us-east-1a
+      CidrBlock: 10.0.1.0/24
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: subnet-publica-1a-generaciondorada
+
+  PublicSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref GeneracionDoradaVPC
+      AvailabilityZone: us-east-1b
+      CidrBlock: 10.0.4.0/24
+      MapPublicIpOnLaunch: true
+      Tags:
+        - Key: Name
+          Value: subnet-publica-1b-generaciondorada
+
+  # -------------------------------------------------------------------
+  # 3. SUBREDES PRIVADAS (Para la instancia EC2 app-srv-01 y RDS SQL Server)
+  # Aisladas del trafico entrante desde Internet (defensa en profundidad TR-H08).
+  # Se definen 2 AZs porque el DB Subnet Group de Amazon RDS lo exige como requisito.
+  # -------------------------------------------------------------------
+  PrivateSubnet1:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref GeneracionDoradaVPC
+      AvailabilityZone: us-east-1a
+      CidrBlock: 10.0.2.0/24
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: subnet-privada-1a-generaciondorada
+
+  PrivateSubnet2:
+    Type: AWS::EC2::Subnet
+    Properties:
+      VpcId: !Ref GeneracionDoradaVPC
+      AvailabilityZone: us-east-1b
+      CidrBlock: 10.0.3.0/24
+      MapPublicIpOnLaunch: false
+      Tags:
+        - Key: Name
+          Value: subnet-privada-1b-generaciondorada
+
+  # -------------------------------------------------------------------
+  # 4. INTERNET GATEWAY (IGW) Y SU ADJUNCION A LA VPC
+  # Permite la comunicacion entre los recursos de la VPC e Internet.
+  # -------------------------------------------------------------------
+  InternetGateway:
+    Type: AWS::EC2::InternetGateway
+    Properties:
+      Tags:
+        - Key: Name
+          Value: igw-generaciondorada
+
+  VPCGatewayAttachment:
+    Type: AWS::EC2::VPCGatewayAttachment
+    Properties:
+      VpcId: !Ref GeneracionDoradaVPC
+      InternetGatewayId: !Ref InternetGateway
+
+  # -------------------------------------------------------------------
+  # 5. TABLA DE RUTAS PUBLICA Y ASOCIACIONES
+  # Dirige el trafico saliente (0.0.0.0/0) hacia el Internet Gateway
+  # y vincula explicitamente las dos subredes publicas.
+  # -------------------------------------------------------------------
+  PublicRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !Ref GeneracionDoradaVPC
+      Tags:
+        - Key: Name
+          Value: rtb-publica-generaciondorada
+
+  DefaultPublicRoute:
+    Type: AWS::EC2::Route
+    DependsOn: VPCGatewayAttachment
+    Properties:
+      RouteTableId: !Ref PublicRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      GatewayId: !Ref InternetGateway
+
+  PublicSubnet1RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet1
+      RouteTableId: !Ref PublicRouteTable
+
+  PublicSubnet2RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !Ref PublicSubnet2
+      RouteTableId: !Ref PublicRouteTable
+
+# =====================================================================
+# SALIDAS (Outputs)
+# Exporta los IDs de red para que futuras plantillas (ALB, EC2, RDS)
+# puedan referenciarlos.
+# =====================================================================
+Outputs:
+  VPCId:
+    Description: ID de la VPC principal
+    Value: !Ref GeneracionDoradaVPC
+    Export:
+      Name: !Sub "${AWS::StackName}-VPCId"
+
+  PublicSubnet1Id:
+    Description: ID de la Subred Publica 1 (us-east-1a)
+    Value: !Ref PublicSubnet1
+    Export:
+      Name: !Sub "${AWS::StackName}-PublicSubnet1Id"
+
+  PublicSubnet2Id:
+    Description: ID de la Subred Publica 2 (us-east-1b)
+    Value: !Ref PublicSubnet2
+    Export:
+      Name: !Sub "${AWS::StackName}-PublicSubnet2Id"
+
+  PrivateSubnet1Id:
+    Description: ID de la Subred Privada 1 (us-east-1a - EC2 y RDS)
+    Value: !Ref PrivateSubnet1
+    Export:
+      Name: !Sub "${AWS::StackName}-PrivateSubnet1Id"
+
+  PrivateSubnet2Id:
+    Description: ID de la Subred Privada 2 (us-east-1b - RDS Subnet Group)
+    Value: !Ref PrivateSubnet2
+    Export:
+      Name: !Sub "${AWS::StackName}-PrivateSubnet2Id"

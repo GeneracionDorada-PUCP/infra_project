@@ -1,0 +1,55 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Infraestructura de Computo (Instancia EC2 Windows Server 2022 y Volumen EBS gp3)
+  en subred privada para el Sistema de Informacion Web - La Generacion Dorada.
+  Usa el LabInstanceProfile preexistente de AWS Academy (no se puede crear IAM).
+
+# =====================================================================
+# RECURSOS (Resources)
+# Consume la subred privada de 'red-generacion-dorada' y el
+# Security Group de EC2 de 'seguridad-nat-generacion-dorada'.
+# =====================================================================
+Resources:
+
+  # -------------------------------------------------------------------
+  # INSTANCIA EC2 WINDOWS SERVER 2022 (app-srv-01)
+  # Servidor de aplicacion (Apache HTTP Server 2.4 + Node.js 24 LTS)
+  # desplegado en la Subred Privada 1 (us-east-1a) con salida a Internet
+  # a traves del NAT Gateway.
+  # El acceso por SSM se obtiene con el LabInstanceProfile (rol LabRole),
+  # que ya existe en la cuenta del laboratorio.
+  # -------------------------------------------------------------------
+  AppServerInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      # Obtiene dinamicamente el AMI oficial mas reciente de Windows Server 2022 Base
+      ImageId: "{{resolve:ssm:/aws/service/ami-windows-latest/Windows_Server-2022-English-Full-Base}}"
+      InstanceType: t3.medium
+      SubnetId: !ImportValue red-generacion-dorada-PrivateSubnet1Id
+      SecurityGroupIds:
+        - !ImportValue seguridad-nat-generacion-dorada-EC2SecurityGroupId
+      IamInstanceProfile: LabInstanceProfile
+      # Par de claves (Key Pair) necesario para descifrar la contrasena de Administrador de Windows
+      KeyName: llave-generacion-dorada
+      # Ampliacion del disco raiz (/dev/sda1) a 50 GB gp3 para SO, Apache, Node.js y logs
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs:
+            VolumeSize: 50
+            VolumeType: gp3
+            DeleteOnTermination: true
+      Tags:
+        - Key: Name
+          Value: app-srv-01
+
+# =====================================================================
+# SALIDAS (Outputs)
+# Exporta el InstanceId para conectarse por SSM y para registrarlo
+# posteriormente en el Target Group del Application Load Balancer.
+# =====================================================================
+Outputs:
+  InstanceId:
+    Description: ID de la instancia EC2 Windows Server (app-srv-01)
+    Value: !Ref AppServerInstance
+    Export:
+      Name: !Sub "${AWS::StackName}-InstanceId"

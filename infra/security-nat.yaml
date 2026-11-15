@@ -1,0 +1,176 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Infraestructura de salida a Internet privada (NAT Gateway, Tabla de Rutas Privada)
+  y Grupos de Seguridad (ALB, EC2 y RDS) para La Generacion Dorada.
+
+# =====================================================================
+# RECURSOS (Resources)
+# Consume los valores exportados por el stack 'red-generacion-dorada'.
+# =====================================================================
+Resources:
+  # -------------------------------------------------------------------
+  # 1. ELASTIC IP (EIP) PARA EL NAT GATEWAY
+  # IP publica estatica requerida por AWS para operar el NAT Gateway.
+  # -------------------------------------------------------------------
+  NatGatewayEIP:
+    Type: AWS::EC2::EIP
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: eip-nat-generaciondorada
+
+  # -------------------------------------------------------------------
+  # 2. NAT GATEWAY (nat-gw-01)
+  # Ubicado en la Subred Publica 1. Permite que las instancias en
+  # subredes privadas salgan a Internet (ej. API de Stripe y parches)
+  # bloqueando cualquier conexion entrante no solicitada.
+  # -------------------------------------------------------------------
+  NatGateway:
+    Type: AWS::EC2::NatGateway
+    Properties:
+      AllocationId: !GetAtt NatGatewayEIP.AllocationId
+      SubnetId: !ImportValue red-generacion-dorada-PublicSubnet1Id
+      Tags:
+        - Key: Name
+          Value: nat-gw-01-generaciondorada
+
+  # -------------------------------------------------------------------
+  # 3. TABLA DE RUTAS PRIVADA Y RUTA SALIENTE AL NAT GATEWAY
+  # Dirige todo el trafico hacia Internet (0.0.0.0/0) de las subredes
+  # privadas a traves del NAT Gateway.
+  # -------------------------------------------------------------------
+  PrivateRouteTable:
+    Type: AWS::EC2::RouteTable
+    Properties:
+      VpcId: !ImportValue red-generacion-dorada-VPCId
+      Tags:
+        - Key: Name
+          Value: rtb-privada-generaciondorada
+
+  DefaultPrivateRoute:
+    Type: AWS::EC2::Route
+    Properties:
+      RouteTableId: !Ref PrivateRouteTable
+      DestinationCidrBlock: 0.0.0.0/0
+      NatGatewayId: !Ref NatGateway
+
+  # -------------------------------------------------------------------
+  # 4. ASOCIACIONES DE LA TABLA DE RUTAS PRIVADA
+  # Vincula las dos subredes privadas (importadas del stack de red)
+  # con la tabla de rutas privada.
+  # -------------------------------------------------------------------
+  PrivateSubnet1RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !ImportValue red-generacion-dorada-PrivateSubnet1Id
+      RouteTableId: !Ref PrivateRouteTable
+
+  PrivateSubnet2RouteTableAssociation:
+    Type: AWS::EC2::SubnetRouteTableAssociation
+    Properties:
+      SubnetId: !ImportValue red-generacion-dorada-PrivateSubnet2Id
+      RouteTableId: !Ref PrivateRouteTable
+
+  # -------------------------------------------------------------------
+  # 5. SECURITY GROUP DEL APPLICATION LOAD BALANCER (ALB)
+  # Unico punto de entrada publico. Permite trafico HTTP (80, para
+  # redireccion a HTTPS) y HTTPS (443) desde cualquier IP (0.0.0.0/0).
+  # -------------------------------------------------------------------
+  ALBSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: alb-generaciondorada
+      GroupDescription: Permite trafico HTTP (80) y HTTPS (443) desde Internet hacia el ALB
+      VpcId: !ImportValue red-generacion-dorada-VPCId
+      SecurityGroupIngress:
+        - Description: Permitir HTTP desde cualquier lugar (para redireccion a 443)
+          IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+        - Description: Permitir HTTPS desde cualquier lugar (usuarios y webhooks de Stripe)
+          IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: alb-generaciondorada
+
+  # -------------------------------------------------------------------
+  # 6. SECURITY GROUP DE LA INSTANCIA EC2 (app-srv-01)
+  # Defensa en profundidad: solo acepta trafico HTTPS (443) proveniente
+  # exclusivamente del Security Group del ALB. Permite todo el trafico
+  # de salida (hacia RDS, Secrets Manager y Stripe via NAT).
+  # -------------------------------------------------------------------
+  EC2SecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: ec2-generaciondorada
+      GroupDescription: Permite HTTPS (443) unicamente desde el ALB y todo el trafico de salida
+      VpcId: !ImportValue red-generacion-dorada-VPCId
+      SecurityGroupIngress:
+        - Description: Permitir HTTPS (re-cifrado) exclusivamente desde el ALB
+          IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          SourceSecurityGroupId: !Ref ALBSecurityGroup
+      SecurityGroupEgress:
+        - Description: Permitir todo el trafico saliente (RDS, Secrets Manager, Stripe via NAT)
+          IpProtocol: "-1"
+          CidrIp: 0.0.0.0/0
+      Tags:
+        - Key: Name
+          Value: ec2-generaciondorada
+
+  # -------------------------------------------------------------------
+  # 7. SECURITY GROUP DE LA BASE DE DATOS RDS
+  # Aisla la base de datos: solo permite conexiones en el puerto 5432
+  # (PostgreSQL) cuyo origen sea el Security Group de la instancia EC2.
+  # -------------------------------------------------------------------
+  RDSSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupName: rds-generaciondorada
+      GroupDescription: Permite acceso a base de datos (puerto 5432) unicamente desde la EC2
+      VpcId: !ImportValue red-generacion-dorada-VPCId
+      SecurityGroupIngress:
+        - Description: Permitir conexion PostgreSQL exclusivamente desde la instancia EC2
+          IpProtocol: tcp
+          FromPort: 5432
+          ToPort: 5432
+          SourceSecurityGroupId: !Ref EC2SecurityGroup
+      Tags:
+        - Key: Name
+          Value: rds-generaciondorada
+
+# =====================================================================
+# SALIDAS (Outputs)
+# Exporta los IDs de los Security Groups para usarlos en los siguientes
+# stacks (EC2, RDS y ALB).
+# =====================================================================
+Outputs:
+  NatGatewayId:
+    Description: ID del NAT Gateway
+    Value: !Ref NatGateway
+    Export:
+      Name: !Sub "${AWS::StackName}-NatGatewayId"
+
+  ALBSecurityGroupId:
+    Description: ID del Security Group del ALB
+    Value: !Ref ALBSecurityGroup
+    Export:
+      Name: !Sub "${AWS::StackName}-ALBSecurityGroupId"
+
+  EC2SecurityGroupId:
+    Description: ID del Security Group de la instancia EC2
+    Value: !Ref EC2SecurityGroup
+    Export:
+      Name: !Sub "${AWS::StackName}-EC2SecurityGroupId"
+
+  RDSSecurityGroupId:
+    Description: ID del Security Group de la instancia RDS
+    Value: !Ref RDSSecurityGroup
+    Export:
+      Name: !Sub "${AWS::StackName}-RDSSecurityGroupId"
