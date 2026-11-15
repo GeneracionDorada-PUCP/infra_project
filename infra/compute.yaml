@@ -1,13 +1,14 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >
-  Infraestructura de Computo (Instancia EC2 Windows Server 2022 y Volumen EBS gp3)
+  Infraestructura de Computo (Instancia EC2 Windows Server 2022, Volumen EBS gp3 y Bootstrap via S3)
   en subred privada para el Sistema de Informacion Web - La Generacion Dorada.
   Usa el LabInstanceProfile preexistente de AWS Academy (no se puede crear IAM).
 
 # =====================================================================
 # RECURSOS (Resources)
-# Consume la subred privada de 'red-generacion-dorada' y el
-# Security Group de EC2 de 'seguridad-nat-generacion-dorada'.
+# Consume la subred privada de 'red-generacion-dorada', el Security Group
+# de EC2 de 'seguridad-nat-generacion-dorada' y el Bucket S3 de
+# 'storage-generacion-dorada'.
 # =====================================================================
 Resources:
 
@@ -16,8 +17,6 @@ Resources:
   # Servidor de aplicacion (Apache HTTP Server 2.4 + Node.js 24 LTS)
   # desplegado en la Subred Privada 1 (us-east-1a) con salida a Internet
   # a traves del NAT Gateway.
-  # El acceso por SSM se obtiene con el LabInstanceProfile (rol LabRole),
-  # que ya existe en la cuenta del laboratorio.
   # -------------------------------------------------------------------
   AppServerInstance:
     Type: AWS::EC2::Instance
@@ -38,6 +37,29 @@ Resources:
             VolumeSize: 50
             VolumeType: gp3
             DeleteOnTermination: true
+      # Script Bootstrap ligero (< 1 KB) codificado en Base64:
+      # Instala AWS CLI v2, descarga setup-server.ps1 desde S3 y lo ejecuta registrando todo en C:\userdata.log
+      UserData:
+        Fn::Base64: !Sub
+          - |
+            <powershell>
+            Start-Transcript -Path "C:\userdata.log" -Append
+            $ProgressPreference = "SilentlyContinue"
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+            # 1. Instalar AWS CLI v2 silenciosamente
+            $Msi = "C:\AWSCLIV2.msi"
+            Invoke-WebRequest -Uri "https://awscli.amazonaws.com/AWSCLIV2.msi" -OutFile $Msi -UseBasicParsing
+            Start-Process msiexec.exe -ArgumentList "/i `"$Msi`" /qn /norestart" -Wait
+            $env:Path += ";C:\Program Files\Amazon\AWSCLIV2"
+
+            # 2. Descargar setup-server.ps1 desde el Bucket S3 y ejecutarlo
+            aws s3 cp "s3://${BucketName}/setup-server.ps1" "C:\setup-server.ps1"
+            powershell.exe -ExecutionPolicy Bypass -File "C:\setup-server.ps1"
+
+            Stop-Transcript
+            </powershell>
+          - BucketName: !ImportValue storage-generacion-dorada-BucketName
       Tags:
         - Key: Name
           Value: app-srv-01

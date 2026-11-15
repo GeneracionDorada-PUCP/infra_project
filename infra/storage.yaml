@@ -1,0 +1,48 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Infraestructura de Almacenamiento (Bucket S3 privado, cifrado y versionado)
+  para artefactos y scripts de bootstrap (setup-server.ps1) - La Generacion Dorada.
+
+# =====================================================================
+# RECURSOS (Resources)
+# Define el bucket S3 privado que almacena los scripts de aprovisionamiento.
+# =====================================================================
+Resources:
+
+  # -------------------------------------------------------------------
+  # BUCKET S3 DE INFRAESTRUCTURA (Bootstrap & Artefactos)
+  # - Nombre unico global combinando el prefijo y el AWS Account ID.
+  # - Bloqueo total de acceso publico (PublicAccessBlockConfiguration).
+  # - Cifrado en reposo por defecto con AES256 (SSE-S3).
+  # - Versionado habilitado para trazabilidad y recuperacion de scripts.
+  # -------------------------------------------------------------------
+  InfraBootstrapBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub "infra-generacion-dorada-${AWS::AccountId}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      Tags:
+        - Key: Name
+          Value: !Sub "infra-generacion-dorada-${AWS::AccountId}"
+
+# =====================================================================
+# SALIDAS (Outputs)
+# Exporta el nombre del bucket S3 para que compute.yaml pueda descargar
+# el script setup-server.ps1 durante el arranque (UserData).
+# =====================================================================
+Outputs:
+  BucketName:
+    Description: Nombre del Bucket S3 de infraestructura y bootstrap
+    Value: !Ref InfraBootstrapBucket
+    Export:
+      Name: !Sub "${AWS::StackName}-BucketName"
