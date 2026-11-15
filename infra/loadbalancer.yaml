@@ -1,0 +1,90 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Infraestructura de Balanceo de Carga (Application Load Balancer, Target Group,
+  Registro de Instancia EC2 y Listener HTTP 80) para La Generacion Dorada.
+
+# =====================================================================
+# RECURSOS (Resources)
+# Consume la VPC y subredes publicas de 'red-generacion-dorada',
+# el Security Group del ALB de 'seguridad-nat-generacion-dorada' y
+# el InstanceId de 'computo-generacion-dorada'.
+# =====================================================================
+Resources:
+
+  # -------------------------------------------------------------------
+  # 1. TARGET GROUP Y REGISTRO DE INSTANCIA (tg-app-srv)
+  # En CloudFormation, el "Target Group Attachment" se define directamente
+  # dentro de la propiedad 'Targets' del recurso TargetGroup, registrando
+  # la instancia EC2 (app-srv-01) en el puerto 80.
+  # -------------------------------------------------------------------
+  AppTargetGroup:
+    Type: AWS::ElasticLoadBalancingV2::TargetGroup
+    Properties:
+      Name: tg-app-srv
+      TargetType: instance
+      Port: 80
+      Protocol: HTTP
+      VpcId: !ImportValue red-generacion-dorada-VPCId
+      HealthCheckProtocol: HTTP
+      HealthCheckPort: "80"
+      HealthCheckPath: /
+      Matcher:
+        HttpCode: "200-399"
+      Targets:
+        - Id: !ImportValue computo-generacion-dorada-InstanceId
+          Port: 80
+      Tags:
+        - Key: Name
+          Value: tg-app-srv
+
+  # -------------------------------------------------------------------
+  # 2. APPLICATION LOAD BALANCER (alb-generaciondorada)
+  # Balanceador publico (internet-facing) desplegado en las dos subredes
+  # publicas (us-east-1a y us-east-1b) y protegido por el SG del ALB.
+  # -------------------------------------------------------------------
+  ApplicationLoadBalancer:
+    Type: AWS::ElasticLoadBalancingV2::LoadBalancer
+    Properties:
+      Name: alb-generaciondorada
+      Type: application
+      Scheme: internet-facing
+      IpAddressType: ipv4
+      Subnets:
+        - !ImportValue red-generacion-dorada-PublicSubnet1Id
+        - !ImportValue red-generacion-dorada-PublicSubnet2Id
+      SecurityGroups:
+        - !ImportValue seguridad-nat-generacion-dorada-ALBSecurityGroupId
+      Tags:
+        - Key: Name
+          Value: alb-generaciondorada
+
+  # -------------------------------------------------------------------
+  # 3. LISTENER HTTP (Puerto 80)
+  # Escucha peticiones entrantes en el puerto 80 del ALB y las reenvia
+  # por defecto al Target Group 'tg-app-srv'.
+  # -------------------------------------------------------------------
+  ALBHttpListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref ApplicationLoadBalancer
+      Port: 80
+      Protocol: HTTP
+      DefaultActions:
+        - Type: forward
+          TargetGroupArn: !Ref AppTargetGroup
+
+# =====================================================================
+# SALIDAS (Outputs)
+# Exporta el DNS publico y la URL del Application Load Balancer para
+# acceder al portal web y configurar el webhook de Stripe.
+# =====================================================================
+Outputs:
+  ALBDNSName:
+    Description: Nombre DNS publico del Application Load Balancer
+    Value: !GetAtt ApplicationLoadBalancer.DNSName
+    Export:
+      Name: !Sub "${AWS::StackName}-ALBDNSName"
+
+  ALBUrl:
+    Description: URL publica de acceso al sistema
+    Value: !Sub "http://${ApplicationLoadBalancer.DNSName}"

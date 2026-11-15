@@ -100,9 +100,9 @@ Resources:
 
   # -------------------------------------------------------------------
   # 6. SECURITY GROUP DE LA INSTANCIA EC2 (app-srv-01)
-  # Defensa en profundidad: solo acepta trafico HTTPS (443) proveniente
-  # exclusivamente del Security Group del ALB. Permite todo el trafico
-  # de salida (hacia RDS, Secrets Manager y Stripe via NAT).
+  # Defensa en profundidad: solo acepta trafico HTTP (80) y HTTPS (443)
+  # proveniente exclusivamente del Security Group del ALB. Permite todo
+  # el trafico de salida (hacia RDS, Secrets Manager y Stripe via NAT).
   # -------------------------------------------------------------------
   EC2SecurityGroup:
     Type: AWS::EC2::SecurityGroup
@@ -111,6 +111,11 @@ Resources:
       GroupDescription: Permite HTTPS (443) unicamente desde el ALB y todo el trafico de salida
       VpcId: !ImportValue red-generacion-dorada-VPCId
       SecurityGroupIngress:
+        - Description: Permitir HTTP (puerto 80 y Health Check) exclusivamente desde el ALB
+          IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          SourceSecurityGroupId: !Ref ALBSecurityGroup
         - Description: Permitir HTTPS (re-cifrado) exclusivamente desde el ALB
           IpProtocol: tcp
           FromPort: 443
