@@ -129,6 +129,7 @@ Write-Host " -> Configurando $HttpdConfPath (mod_rewrite, mod_proxy, SPA y /api)
 Copy-Item -Path $HttpdConfPath -Destination "$HttpdConfPath.bak" -Force
 
 $ConfContent = Get-Content -Path $HttpdConfPath -Raw
+$ConfContent = $ConfContent -replace 'C:/Apache24-64', 'C:/Apache24'
 
 # a) Definir ServerName para evitar advertencias AH00558 al iniciar el servicio
 $ConfContent = $ConfContent -replace '(?m)^#?ServerName\s+www\.example\.com:80', 'ServerName localhost:80'
