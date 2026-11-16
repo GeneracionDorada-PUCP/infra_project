@@ -62,17 +62,20 @@ try {
     $PrevErrorAction = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
 
-    aws secretsmanager get-secret-value --secret-id $SecretId --region us-east-1 --query SecretString --output text > $EnvFilePath 2>$null
+    $secretRaw = aws secretsmanager get-secret-value --secret-id $SecretId --region us-east-1 --output json 2>$null
     $AwsExitCode = $LASTEXITCODE
 
     $ErrorActionPreference = $PrevErrorAction
 
-    if ($AwsExitCode -ne 0 -or -not (Test-Path $EnvFilePath) -or (Get-Item $EnvFilePath).Length -eq 0) {
-        if (Test-Path $EnvFilePath) { Remove-Item $EnvFilePath -Force -ErrorAction SilentlyContinue }
+    if ($AwsExitCode -ne 0 -or [string]::IsNullOrWhiteSpace($secretRaw)) {
         throw "El secreto '$SecretId' no existe o no pudo ser recuperado (ExitCode: $AwsExitCode)."
     }
 
-    Write-Host " -> Archivo .env descargado exitosamente en $EnvFilePath." -ForegroundColor Green
+    $secretJson = $secretRaw | Out-String | ConvertFrom-Json
+    $secretText = $secretJson.SecretString
+    [System.IO.File]::WriteAllText($EnvFilePath, $secretText, (New-Object System.Text.UTF8Encoding $false))
+
+    Write-Host " -> Archivo .env descargado y guardado en UTF-8 (sin BOM) en $EnvFilePath." -ForegroundColor Green
 } catch {
     $ErrorActionPreference = "Stop"
     Write-Host "No se pudo obtener el .env desde Secrets Manager." -ForegroundColor Yellow
@@ -198,6 +201,7 @@ Write-Host " -> Configurando $HttpdConfPath (mod_rewrite, mod_proxy, SPA y /api)
 Copy-Item -Path $HttpdConfPath -Destination "$HttpdConfPath.bak" -Force
 
 $ConfContent = Get-Content -Path $HttpdConfPath -Raw
+$ConfContent = $ConfContent -replace 'C:/Apache24-64', 'C:/Apache24'
 
 # a) Definir ServerName para evitar advertencias AH00558 al iniciar el servicio
 $ConfContent = $ConfContent -replace '(?m)^#?ServerName\s+www\.example\.com:80', 'ServerName localhost:80'
