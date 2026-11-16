@@ -1,0 +1,403 @@
+<#
+.SYNOPSIS
+    Orquestador maestro idempotente (IaC + Bootstrap) para desplegar la infraestructura
+    completa de "La Generacion Dorada" en AWS con proteccion contra reemplazos.
+
+.DESCRIPTION
+    Despliega los 7 stacks de CloudFormation en orden estricto de dependencias:
+    1. network       -> red-generacion-dorada            (templates/network.yaml)
+    2. security-nat  -> seguridad-nat-generacion-dorada  (templates/security-nat.yaml)
+    3. storage       -> storage-generacion-dorada        (templates/storage.yaml) + subida S3
+    4. database      -> base-datos-generacion-dorada     (templates/database.yaml)
+    5. loadbalancer  -> balanceador-generacion-dorada    (templates/loadbalancer.yaml)
+    6. compute       -> computo-generacion-dorada        (templates/compute.yaml) + registro ALB
+    7. observability -> observabilidad-generacion-dorada (templates/observability.yaml)
+
+.PARAMETER Region
+    Region de AWS donde se desplegara la infraestructura (Default: us-east-1).
+
+.PARAMETER CertificateArn
+    ARN del certificado SSL/TLS en ACM (se inyecta solo si el template declara el parametro CertificateArn).
+
+.PARAMETER ApacheZipPath
+    Ruta local al binario ZIP de Apache Lounge win64 (Default: $env:USERPROFILE\Downloads\httpd-2.4.66-251206-Win64-VS17.zip).
+
+.PARAMETER Stacks
+    Lista opcional de stacks a desplegar (por clave corta o nombre completo de stack). Por defecto despliega todos.
+
+.PARAMETER DryRun
+    Crea e inspecciona los Change Sets mostrando la tabla de cambios sin aplicarlos ni modificar recursos.
+
+.PARAMETER AllowReplacement
+    Permite ejecutar Change Sets en stacks existentes aunque incluyan Replacement = True/Conditional o Action = Remove.
+#>
+
+param(
+    [string]$Region = "us-east-1",
+    [string]$CertificateArn = "arn:aws:acm:us-east-1:549579195825:certificate/a7306091-1703-4ebb-a361-3e919b782f37",
+    [string]$ApacheZipPath = "$env:USERPROFILE\Downloads\httpd-2.4.66-251206-Win64-VS17.zip",
+    [string[]]$Stacks = @("network", "security-nat", "storage", "database", "loadbalancer", "compute", "observability"),
+    [switch]$DryRun,
+    [switch]$AllowReplacement
+)
+
+$ErrorActionPreference = "Stop"
+
+# =====================================================================
+# 1. RESOLUCION DE RUTAS LOCALES CON $PSScriptRoot
+# =====================================================================
+$TemplatesDir = Join-Path $PSScriptRoot "templates"
+$ScriptsDir   = Join-Path $PSScriptRoot "scripts"
+$SetupScript  = Join-Path $ScriptsDir "setup-server.ps1"
+
+if (-not (Test-Path $TemplatesDir)) {
+    throw "No se encontro el directorio de plantillas en: $TemplatesDir"
+}
+if (-not (Test-Path $SetupScript)) {
+    throw "No se encontro el script de aprovisionamiento en: $SetupScript"
+}
+
+$StackDefinitions = @(
+    @{ Key = "network";       StackName = "red-generacion-dorada";            Template = Join-Path $TemplatesDir "network.yaml" }
+    @{ Key = "security-nat";  StackName = "seguridad-nat-generacion-dorada";  Template = Join-Path $TemplatesDir "security-nat.yaml" }
+    @{ Key = "storage";       StackName = "storage-generacion-dorada";        Template = Join-Path $TemplatesDir "storage.yaml" }
+    @{ Key = "database";      StackName = "base-datos-generacion-dorada";     Template = Join-Path $TemplatesDir "database.yaml" }
+    @{ Key = "loadbalancer";  StackName = "balanceador-generacion-dorada";    Template = Join-Path $TemplatesDir "loadbalancer.yaml" }
+    @{ Key = "compute";       StackName = "computo-generacion-dorada";        Template = Join-Path $TemplatesDir "compute.yaml" }
+    @{ Key = "observability"; StackName = "observabilidad-generacion-dorada"; Template = Join-Path $TemplatesDir "observability.yaml" }
+)
+
+foreach ($def in $StackDefinitions) {
+    if (-not (Test-Path $def.Template)) {
+        throw "No se encontro el template requerido: $($def.Template)"
+    }
+}
+
+# =====================================================================
+# 2. FUNCIONES AUXILIARES DE ORQUESTACION Y PROTECCION DE CHANGE SETS
+# =====================================================================
+function Test-StackExists {
+    param([string]$StackName)
+    $PrevEA = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $status = aws cloudformation describe-stacks --stack-name $StackName --query "Stacks[0].StackStatus" --output text --region $Region 2>$null
+    $code = $LASTEXITCODE
+    $ErrorActionPreference = $PrevEA
+
+    if ($code -ne 0 -or [string]::IsNullOrWhiteSpace($status) -or $status -eq "REVIEW_IN_PROGRESS") {
+        return $false
+    }
+    return $true
+}
+
+function Test-TemplateDeclaresParameter {
+    param(
+        [string]$TemplatePath,
+        [string]$ParameterName
+    )
+    $content = Get-Content -Path $TemplatePath -Raw
+    if ($content -match "(?ms)^Parameters\s*:.*^\s{2}$([regex]::Escape($ParameterName))\s*:") {
+        return $true
+    }
+    return $false
+}
+
+function Get-StackOutput {
+    param(
+        [string]$StackName,
+        [string]$OutputKey
+    )
+    $PrevEA = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $val = aws cloudformation describe-stacks `
+        --stack-name $StackName `
+        --query "Stacks[0].Outputs[?OutputKey=='$OutputKey'].OutputValue" `
+        --output text `
+        --region $Region 2>$null
+    $code = $LASTEXITCODE
+    $ErrorActionPreference = $PrevEA
+    if ($code -ne 0 -or $val -eq "None") { return $null }
+    return $val
+}
+
+function Deploy-CloudFormationStack {
+    param(
+        [string]$Key,
+        [string]$StackName,
+        [string]$TemplatePath
+    )
+
+    Write-Host "`n[$Key] Procesando stack '$StackName' ($(Split-Path $TemplatePath -Leaf))..." -ForegroundColor Yellow
+
+    # Construir argumentos base para aws cloudformation deploy
+    $deployArgs = @(
+        "cloudformation", "deploy",
+        "--template-file", $TemplatePath,
+        "--stack-name", $StackName,
+        "--region", $Region,
+        "--no-fail-on-empty-changeset"
+    )
+
+    # Pasar CertificateArn solo si el template declara ese parametro
+    if ((Test-TemplateDeclaresParameter -TemplatePath $TemplatePath -ParameterName "CertificateArn") -and -not [string]::IsNullOrWhiteSpace($CertificateArn)) {
+        Write-Host " -> Inyectando parametro CertificateArn declarado en el template." -ForegroundColor Gray
+        $deployArgs += @("--parameter-overrides", "CertificateArn=$CertificateArn")
+    }
+
+    $stackExists = Test-StackExists -StackName $StackName
+
+    # Si el stack NO existe aun y no estamos en modo -DryRun, desplegar directamente
+    if (-not $stackExists -and -not $DryRun) {
+        Write-Host " -> El stack '$StackName' no existe aun. Creando stack..." -ForegroundColor Cyan
+        & aws @deployArgs
+        if ($LASTEXITCODE -ne 0) {
+            throw "Fallo la creacion del stack '$StackName'."
+        }
+        Write-Host " -> Stack '$StackName' creado exitosamente." -ForegroundColor Green
+        return "CREATED"
+    }
+
+    # Si el stack YA existe (o si se solicito -DryRun), crear primero el Change Set sin ejecutarlo
+    $csArgs = $deployArgs + @("--no-execute-changeset")
+    Write-Host " -> Generando Change Set (--no-execute-changeset) para '$StackName'..." -ForegroundColor Cyan
+
+    $PrevEA = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $deployOutput = & aws @csArgs 2>&1 | Out-String
+    $deployExitCode = $LASTEXITCODE
+    $ErrorActionPreference = $PrevEA
+
+    if ($deployExitCode -ne 0) {
+        throw "Error al crear el Change Set para '$StackName':`n$deployOutput"
+    }
+
+    if ($deployOutput -match "No changes to deploy") {
+        Write-Host " -> Sin cambios en '$StackName'." -ForegroundColor Green
+        return "NO_CHANGES"
+    }
+
+    # Obtener el ID/ARN del Change Set creado
+    $changeSetId = $null
+    if ($deployOutput -match "(--change-set-name\s+)([^\s\r\n]+)") {
+        $changeSetId = $Matches[2]
+    } else {
+        $changeSetId = aws cloudformation list-change-sets `
+            --stack-name $StackName `
+            --query "Summaries[-1].ChangeSetId" `
+            --output text `
+            --region $Region
+        if ($LASTEXITCODE -ne 0) {
+            throw "No se pudo obtener el ChangeSetId para '$StackName'."
+        }
+    }
+
+    # Describir el Change Set para inspeccionar recursos, acciones y reemplazos
+    $csJsonRaw = aws cloudformation describe-change-set `
+        --stack-name $StackName `
+        --change-set-name $changeSetId `
+        --region $Region `
+        --output json
+    if ($LASTEXITCODE -ne 0) {
+        throw "Fallo describe-change-set para '$StackName'."
+    }
+
+    $csData = $csJsonRaw | ConvertFrom-Json
+    if (-not $csData.Changes -or $csData.Changes.Count -eq 0) {
+        Write-Host " -> Sin cambios en '$StackName'." -ForegroundColor Green
+        return "NO_CHANGES"
+    }
+
+    # Construir e imprimir tabla de cambios
+    $changeTable = foreach ($item in $csData.Changes) {
+        $rc = $item.ResourceChange
+        [PSCustomObject]@{
+            Recurso     = $rc.LogicalResourceId
+            Tipo        = $rc.ResourceType
+            Accion      = $rc.Action
+            Replacement = if ($rc.Replacement) { $rc.Replacement } else { "N/A" }
+        }
+    }
+
+    Write-Host " -> Cambios detectados en '$StackName':" -ForegroundColor Cyan
+    $changeTable | Format-Table -AutoSize | Out-Host
+
+    if ($DryRun) {
+        Write-Host " -> [DryRun] Change Set inspeccionado (no se ejecuta)." -ForegroundColor Magenta
+        return "DRY_RUN"
+    }
+
+    # Verificar si algun recurso tiene Replacement = True/Conditional o Action = Remove
+    $dangerousChanges = $changeTable | Where-Object {
+        $_.Replacement -in @("True", "Conditional") -or $_.Accion -eq "Remove"
+    }
+
+    if ($dangerousChanges -and -not $AllowReplacement) {
+        $affected = ($dangerousChanges | ForEach-Object { "$($_.Recurso) (Accion=$($_.Accion), Replacement=$($_.Replacement))" }) -join ", "
+        throw "DETENIDO POR SEGURIDAD: El Change Set para '$StackName' requiere reemplazo o eliminacion de recursos: [$affected]. Si es intencional, vuelve a ejecutar con el switch -AllowReplacement."
+    }
+
+    # Ejecutar el Change Set validado y esperar a que termine la actualizacion
+    Write-Host " -> Ejecutando Change Set en '$StackName'..." -ForegroundColor Cyan
+    aws cloudformation execute-change-set `
+        --stack-name $StackName `
+        --change-set-name $changeSetId `
+        --region $Region
+    if ($LASTEXITCODE -ne 0) {
+        throw "Fallo execute-change-set en '$StackName'."
+    }
+
+    if ($stackExists) {
+        Write-Host " -> Esperando a que finalice la actualizacion de '$StackName'..." -ForegroundColor Cyan
+        aws cloudformation wait stack-update-complete --stack-name $StackName --region $Region
+    } else {
+        Write-Host " -> Esperando a que finalice la creacion de '$StackName'..." -ForegroundColor Cyan
+        aws cloudformation wait stack-create-complete --stack-name $StackName --region $Region
+    }
+
+    if ($LASTEXITCODE -ne 0) {
+        throw "El stack '$StackName' no completo su despliegue correctamente."
+    }
+
+    Write-Host " -> Stack '$StackName' actualizado exitosamente." -ForegroundColor Green
+    return "UPDATED"
+}
+
+function Publish-BootstrapArtifacts {
+    param([string]$BucketName)
+
+    Write-Host "`n[s3-bootstrap] Sincronizando artefactos de bootstrap en s3://$BucketName/ ..." -ForegroundColor Yellow
+
+    if ($DryRun) {
+        Write-Host " -> [DryRun] Se omite subida de setup-server.ps1 y verificacion/subida del ZIP de Apache." -ForegroundColor Magenta
+        return
+    }
+
+    # 1. Subir siempre setup-server.ps1 con la clave exacta 'setup-server.ps1'
+    Write-Host " -> Subiendo 'scripts/setup-server.ps1' a s3://$BucketName/setup-server.ps1 ..."
+    aws s3 cp $SetupScript "s3://$BucketName/setup-server.ps1" --region $Region
+    if ($LASTEXITCODE -ne 0) {
+        throw "Fallo la subida de setup-server.ps1 al bucket S3 '$BucketName'."
+    }
+
+    # 2. Verificar si el ZIP de Apache ya existe en S3 con head-object
+    $ApacheS3Key = "artifacts/httpd-2.4.66-251206-Win64-VS17.zip"
+    $PrevEA = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    aws s3api head-object --bucket $BucketName --key $ApacheS3Key --region $Region >$null 2>&1
+    $headExitCode = $LASTEXITCODE
+    $ErrorActionPreference = $PrevEA
+
+    if ($headExitCode -eq 0) {
+        Write-Host " -> El artefacto '$ApacheS3Key' ya existe en S3. Se omite la subida." -ForegroundColor Green
+    } else {
+        if (-not (Test-Path $ApacheZipPath)) {
+            throw "Falta el artefacto de Apache: no existe en s3://$BucketName/$ApacheS3Key ni en la ruta local '$ApacheZipPath'. Descargalo o especifica -ApacheZipPath."
+        }
+        Write-Host " -> Subiendo '$ApacheZipPath' a s3://$BucketName/$ApacheS3Key ..."
+        aws s3 cp $ApacheZipPath "s3://$BucketName/$ApacheS3Key" --region $Region
+        if ($LASTEXITCODE -ne 0) {
+            throw "Fallo la subida del ZIP de Apache a s3://$BucketName/$ApacheS3Key."
+        }
+        Write-Host " -> Artefacto '$ApacheS3Key' subido exitosamente." -ForegroundColor Green
+    }
+}
+
+# =====================================================================
+# 3. EJECUCION PRINCIPAL DEL ORQUESTADOR
+# =====================================================================
+Write-Host "=================================================================" -ForegroundColor Cyan
+Write-Host " ORQUESTADOR DE DESPLIEGUE IAC - LA GENERACION DORADA (AWS)      " -ForegroundColor Cyan
+Write-Host "=================================================================" -ForegroundColor Cyan
+
+Write-Host "`n[0] Validando sesion de AWS CLI..." -ForegroundColor Yellow
+$AccountId = (aws sts get-caller-identity --query "Account" --output text --region $Region)
+if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($AccountId)) {
+    throw "No se pudo autenticar con AWS CLI. Verifica tus credenciales activas de AWS Academy."
+}
+$BucketName = "infra-generacion-dorada-$AccountId"
+Write-Host " -> Cuenta AWS: $AccountId | Region: $Region | Bucket: $BucketName" -ForegroundColor Green
+
+$ExecutionSummary = @()
+
+foreach ($stackDef in $StackDefinitions) {
+    $isSelected = ($Stacks -contains $stackDef.Key) -or ($Stacks -contains $stackDef.StackName)
+    if (-not $isSelected) {
+        $ExecutionSummary += [PSCustomObject]@{
+            Orden     = $ExecutionSummary.Count + 1
+            Clave     = $stackDef.Key
+            StackName = $stackDef.StackName
+            Resultado = "SKIPPED"
+        }
+        continue
+    }
+
+    # Si se va a desplegar 'loadbalancer' y el template crea un certificado ACM, avisar sobre CNAME
+    if ($stackDef.Key -eq "loadbalancer" -and -not (Test-TemplateDeclaresParameter -TemplatePath $stackDef.Template -ParameterName "CertificateArn")) {
+        Write-Host " [i] Nota: loadbalancer.yaml gestiona MiCertificadoACM. Si el certificado aun no esta validado, CloudFormation esperara el CNAME en Cloudflare." -ForegroundColor Magenta
+    }
+
+    $result = Deploy-CloudFormationStack -Key $stackDef.Key -StackName $stackDef.StackName -TemplatePath $stackDef.Template
+
+    # Acciones posteriores al stack de storage (o antes de compute): asegurar artefactos en S3
+    if ($stackDef.Key -eq "storage") {
+        Publish-BootstrapArtifacts -BucketName $BucketName
+    }
+
+    # Si el usuario filtro solo 'compute' sin 'storage', asegurar igualmente que los artefactos esten en S3 antes de compute
+    if ($stackDef.Key -eq "compute" -and -not (($Stacks -contains "storage") -or ($Stacks -contains "storage-generacion-dorada"))) {
+        Publish-BootstrapArtifacts -BucketName $BucketName
+    }
+
+    # Accion posterior a compute: registrar la instancia EC2 en el Target Group del ALB (Puerto 80)
+    if ($stackDef.Key -eq "compute" -and -not $DryRun) {
+        $tgArn  = Get-StackOutput -StackName "balanceador-generacion-dorada" -OutputKey "AppTargetGroupArn"
+        $instId = Get-StackOutput -StackName "computo-generacion-dorada" -OutputKey "InstanceId"
+        if ($tgArn -and $instId) {
+            aws elbv2 register-targets --target-group-arn $tgArn --targets Id=$instId,Port=80 --region $Region
+            if ($LASTEXITCODE -ne 0) {
+                throw "Fallo el registro de la instancia '$instId' en el Target Group '$tgArn'."
+            }
+            Write-Host " -> Instancia EC2 ($instId) registrada en el Target Group (Puerto 80)." -ForegroundColor Green
+        }
+    }
+
+    $ExecutionSummary += [PSCustomObject]@{
+        Orden     = $ExecutionSummary.Count + 1
+        Clave     = $stackDef.Key
+        StackName = $stackDef.StackName
+        Resultado = $result
+    }
+}
+
+# =====================================================================
+# 4. RESUMEN FINAL DE ESTADO DE STACKS
+# =====================================================================
+Write-Host "`n=================================================================" -ForegroundColor Cyan
+Write-Host " RESUMEN FINAL DE DESPLIEGUE                                     " -ForegroundColor Cyan
+Write-Host "=================================================================" -ForegroundColor Cyan
+
+$FinalTable = foreach ($row in $ExecutionSummary) {
+    $PrevEA = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    $awsStatus = aws cloudformation describe-stacks --stack-name $row.StackName --query "Stacks[0].StackStatus" --output text --region $Region 2>$null
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($awsStatus)) {
+        $awsStatus = "NOT_CREATED"
+    }
+    $ErrorActionPreference = $PrevEA
+
+    [PSCustomObject]@{
+        Clave       = $row.Clave
+        StackName   = $row.StackName
+        AccionLocal = $row.Resultado
+        EstadoAWS   = $awsStatus
+    }
+}
+
+$FinalTable | Format-Table -AutoSize | Out-Host
+
+$AlbDns = Get-StackOutput -StackName "balanceador-generacion-dorada" -OutputKey "ALBDNSName"
+if ($AlbDns) {
+    Write-Host " DNS del ALB : $AlbDns" -ForegroundColor Green
+    Write-Host " URL HTTPS   : https://colegio-generaciondorada.com" -ForegroundColor Green
+}
+Write-Host "=================================================================" -ForegroundColor Cyan

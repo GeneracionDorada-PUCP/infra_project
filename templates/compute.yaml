@@ -1,0 +1,90 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Infraestructura de Computo (Instancia EC2 Windows Server 2022, Volumen EBS gp3 y Bootstrap via S3)
+  en subred privada para el Sistema de Informacion Web - La Generacion Dorada.
+  Usa el LabInstanceProfile preexistente de AWS Academy (no se puede crear IAM).
+
+# =====================================================================
+# RECURSOS (Resources)
+# Consume la subred privada de 'red-generacion-dorada', el Security Group
+# de EC2 de 'seguridad-nat-generacion-dorada', el Bucket S3 de
+# 'storage-generacion-dorada' y el TargetGroupArn de 'balanceador-generacion-dorada'.
+# =====================================================================
+Resources:
+
+  # -------------------------------------------------------------------
+  # INSTANCIA EC2 WINDOWS SERVER 2022 (app-srv-01)
+  # Servidor de aplicacion (Apache HTTP Server 2.4 + Node.js 24 LTS)
+  # desplegado en la Subred Privada 1 (us-east-1a) con salida a Internet
+  # a traves del NAT Gateway.
+  #
+  # Nota sobre el registro en el ALB Target Group:
+  # En CloudFormation no existe el tipo 'AWS::ElasticLoadBalancingV2::TargetGroupAttachment'
+  # (ese recurso es exclusivo de Terraform). Para mantener el ALB desacoplado de la EC2,
+  # importamos 'balanceador-generacion-dorada-TargetGroupArn' y la instancia se registra
+  # dinamicamente en el puerto 80 usando AWS CLI (aws elbv2 register-targets).
+  # -------------------------------------------------------------------
+  AppServerInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      # Obtiene dinamicamente el AMI oficial mas reciente de Windows Server 2022 Base
+      ImageId: "{{resolve:ssm:/aws/service/ami-windows-latest/Windows_Server-2022-English-Full-Base}}"
+      InstanceType: t3.medium
+      SubnetId: !ImportValue red-generacion-dorada-PrivateSubnet1Id
+      SecurityGroupIds:
+        - !ImportValue seguridad-nat-generacion-dorada-EC2SecurityGroupId
+      IamInstanceProfile: LabInstanceProfile
+      # Par de claves (Key Pair) necesario para descifrar la contrasena de Administrador de Windows
+      KeyName: llave-generacion-dorada
+      # Ampliacion del disco raiz (/dev/sda1) a 50 GB gp3 para SO, Apache, Node.js y logs
+      BlockDeviceMappings:
+        - DeviceName: /dev/sda1
+          Ebs:
+            VolumeSize: 50
+            VolumeType: gp3
+            DeleteOnTermination: true
+      # Script Bootstrap ligero codificado en Base64:
+      # 1. Instala AWS CLI v2
+      # 2. Auto-registra esta instancia EC2 en el Target Group del ALB (puerto 80)
+      # 3. Descarga setup-server.ps1 desde S3 y lo ejecuta capturando logs en C:\setup-server.log
+      UserData:
+        Fn::Base64: !Sub
+          - |
+            <powershell>
+            Start-Transcript -Path "C:\userdata.log" -Append
+            $ProgressPreference = "SilentlyContinue"
+            [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+
+            # 1. Instalar AWS CLI v2 silenciosamente
+            $Msi = "C:\AWSCLIV2.msi"
+            Invoke-WebRequest -Uri "https://awscli.amazonaws.com/AWSCLIV2.msi" -OutFile $Msi -UseBasicParsing
+            Start-Process msiexec.exe -ArgumentList "/i `"$Msi`" /qn /norestart" -Wait
+            $env:Path += ";C:\Program Files\Amazon\AWSCLIV2"
+
+            # 2. Registrar dinamicamente esta instancia EC2 en el Target Group del ALB (Puerto 80)
+            $Token = Invoke-RestMethod -Headers @{"X-aws-ec2-metadata-token-ttl-seconds" = "21600"} -Method PUT -Uri "http://169.254.169.254/latest/api/token"
+            $InstanceId = Invoke-RestMethod -Headers @{"X-aws-ec2-metadata-token" = $Token} -Method GET -Uri "http://169.254.169.254/latest/meta-data/instance-id"
+            aws elbv2 register-targets --target-group-arn "${TargetGroupArn}" --targets Id=$InstanceId,Port=80 --region us-east-1
+
+            # 3. Descargar setup-server.ps1 desde el Bucket S3 y ejecutarlo pasando -BucketName
+            aws s3 cp "s3://${BucketName}/setup-server.ps1" "C:\setup-server.ps1"
+            powershell.exe -ExecutionPolicy Bypass -File "C:\setup-server.ps1" -BucketName "${BucketName}" *>&1 | Tee-Object -FilePath "C:\setup-server.log" -Append
+
+            Stop-Transcript
+            </powershell>
+          - BucketName: !ImportValue storage-generacion-dorada-BucketName
+            TargetGroupArn: !ImportValue balanceador-generacion-dorada-TargetGroupArn
+      Tags:
+        - Key: Name
+          Value: app-srv-01
+
+# =====================================================================
+# SALIDAS (Outputs)
+# Exporta el InstanceId para conectarse por SSM o consultarlo por CLI.
+# =====================================================================
+Outputs:
+  InstanceId:
+    Description: ID de la instancia EC2 Windows Server (app-srv-01)
+    Value: !Ref AppServerInstance
+    Export:
+      Name: !Sub "${AWS::StackName}-InstanceId"
