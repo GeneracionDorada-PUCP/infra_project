@@ -1,0 +1,215 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  Infraestructura de Observabilidad Proactiva (CloudWatch Dashboard Well-Architected
+  para ALB, EC2, RDS y NAT Gateway + Alarmas Criticas) - La Generacion Dorada.
+
+# =====================================================================
+# RECURSOS (Resources)
+# Importa dinamicamente los identificadores exportados por:
+# - 'balanceador-generacion-dorada' (ALBFullName)
+# - 'computo-generacion-dorada'     (InstanceId)
+# - 'bd-generacion-dorada'          (DBInstanceId)
+# - 'seguridad-nat-generacion-dorada' (NatGatewayId)
+# =====================================================================
+Resources:
+  # -------------------------------------------------------------------
+  # 1. CLOUDWATCH DASHBOARD (Dashboard-GeneracionDorada)
+  # Distribuido en una cuadricula de 4 paneles (2x2):
+  # - Panel 1 (ALB): RequestCount, HTTPCode_Target_4XX_Count,
+  #                  HTTPCode_Target_5XX_Count y TargetResponseTime (p95).
+  # - Panel 2 (EC2): CPUUtilization, StatusCheckFailed y EBSByteBalance%.
+  # - Panel 3 (RDS): DatabaseConnections, CPUUtilization y FreeStorageSpace.
+  # - Panel 4 (NAT): ActiveConnectionCount y ErrorPortAllocation.
+  # -------------------------------------------------------------------
+  GeneracionDoradaDashboard:
+    Type: AWS::CloudWatch::Dashboard
+    Properties:
+      DashboardName: Dashboard-GeneracionDorada
+      DashboardBody: !Sub
+        - |
+          {
+            "widgets": [
+              {
+                "type": "metric",
+                "x": 0,
+                "y": 0,
+                "width": 12,
+                "height": 6,
+                "properties": {
+                  "metrics": [
+                    [ "AWS/ApplicationELB", "RequestCount", "LoadBalancer", "${ALBFullName}", { "stat": "Sum", "period": 60, "label": "Total Peticiones (RequestCount)", "color": "#1f77b4" } ],
+                    [ ".", "HTTPCode_Target_4XX_Count", ".", ".", { "stat": "Sum", "period": 60, "label": "Errores Cliente 4XX (Target_4XX)", "color": "#ff7f0e" } ],
+                    [ ".", "HTTPCode_Target_5XX_Count", ".", ".", { "stat": "Sum", "period": 60, "label": "Errores Servidor 5XX (Target_5XX)", "color": "#d62728" } ],
+                    [ ".", "TargetResponseTime", ".", ".", { "stat": "p95", "period": 60, "yAxis": "right", "label": "Latencia Backend p95 (s)", "color": "#9467bd" } ]
+                  ],
+                  "view": "timeSeries",
+                  "stacked": false,
+                  "region": "${AWS::Region}",
+                  "title": "1. ALB - Trafico, Errores 4XX/5XX y Latencia p95",
+                  "period": 60,
+                  "yAxis": {
+                    "left": { "min": 0, "label": "Conteo" },
+                    "right": { "min": 0, "label": "Segundos (p95)" }
+                  }
+                }
+              },
+              {
+                "type": "metric",
+                "x": 12,
+                "y": 0,
+                "width": 12,
+                "height": 6,
+                "properties": {
+                  "metrics": [
+                    [ "AWS/EC2", "CPUUtilization", "InstanceId", "${EC2InstanceId}", { "stat": "Average", "period": 60, "label": "CPU Utilization (%)", "color": "#1f77b4" } ],
+                    [ ".", "EBSByteBalance%", ".", ".", { "stat": "Average", "period": 60, "label": "EBS Byte Balance (%)", "color": "#2ca02c" } ],
+                    [ ".", "StatusCheckFailed", ".", ".", { "stat": "Maximum", "period": 60, "yAxis": "right", "label": "Status Check Failed (0=OK, 1=Fallo)", "color": "#d62728" } ]
+                  ],
+                  "view": "timeSeries",
+                  "stacked": false,
+                  "region": "${AWS::Region}",
+                  "title": "2. EC2 (app-srv-01) - CPU, EBS Balance y Status Checks",
+                  "period": 60,
+                  "yAxis": {
+                    "left": { "min": 0, "max": 100, "label": "Porcentaje (%)" },
+                    "right": { "min": 0, "max": 1, "label": "Estado (0/1)" }
+                  }
+                }
+              },
+              {
+                "type": "metric",
+                "x": 0,
+                "y": 6,
+                "width": 12,
+                "height": 6,
+                "properties": {
+                  "metrics": [
+                    [ "AWS/RDS", "CPUUtilization", "DBInstanceIdentifier", "${DBInstanceId}", { "stat": "Average", "period": 60, "label": "RDS CPU Utilization (%)", "color": "#1f77b4" } ],
+                    [ ".", "DatabaseConnections", ".", ".", { "stat": "Average", "period": 60, "label": "Conexiones Activas (DatabaseConnections)", "color": "#ff7f0e" } ],
+                    [ ".", "FreeStorageSpace", ".", ".", { "stat": "Minimum", "period": 60, "yAxis": "right", "label": "Espacio Libre (Bytes)", "color": "#2ca02c" } ]
+                  ],
+                  "view": "timeSeries",
+                  "stacked": false,
+                  "region": "${AWS::Region}",
+                  "title": "3. RDS PostgreSQL (db-generaciondorada-01) - CPU, Conexiones y Disco",
+                  "period": 60,
+                  "yAxis": {
+                    "left": { "min": 0, "label": "CPU (%) / Conexiones" },
+                    "right": { "min": 0, "label": "Bytes Libres" }
+                  }
+                }
+              },
+              {
+                "type": "metric",
+                "x": 12,
+                "y": 6,
+                "width": 12,
+                "height": 6,
+                "properties": {
+                  "metrics": [
+                    [ "AWS/NATGateway", "ActiveConnectionCount", "NatGatewayId", "${NatGatewayId}", { "stat": "Maximum", "period": 60, "label": "Conexiones Activas Salientes", "color": "#1f77b4" } ],
+                    [ ".", "ErrorPortAllocation", ".", ".", { "stat": "Sum", "period": 60, "yAxis": "right", "label": "Errores Asignacion de Puerto (ErrorPortAllocation)", "color": "#d62728" } ]
+                  ],
+                  "view": "timeSeries",
+                  "stacked": false,
+                  "region": "${AWS::Region}",
+                  "title": "4. NAT Gateway (nat-gw-01) - Conexiones y Errores de Puerto",
+                  "period": 60,
+                  "yAxis": {
+                    "left": { "min": 0, "label": "Conexiones" },
+                    "right": { "min": 0, "label": "Errores" }
+                  }
+                }
+              }
+            ]
+          }
+        - ALBFullName: !ImportValue balanceador-generacion-dorada-ALBFullName
+          EC2InstanceId: !ImportValue computo-generacion-dorada-InstanceId
+          DBInstanceId: !ImportValue base-datos-generacion-dorada-DBInstanceId
+          NatGatewayId: !ImportValue seguridad-nat-generacion-dorada-NatGatewayId
+
+  # -------------------------------------------------------------------
+  # 2. ALARMA CLOUDWATCH: ERRORES 5XX EN EL ALB
+  # Se activa si HTTPCode_Target_5XX_Count supera 5 errores en 1 minuto.
+  # TreatMissingData: notBreaching mantiene la alarma en estado OK cuando
+  # no hay errores (ya que el ALB no emite la metrica si el conteo es 0).
+  # -------------------------------------------------------------------
+  ALB5XXErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: Alarma-ALB-5XX-GeneracionDorada
+      AlarmDescription: "Alerta critica: El backend devolvio mas de 5 errores HTTP 5XX en 1 minuto"
+      Namespace: AWS/ApplicationELB
+      MetricName: HTTPCode_Target_5XX_Count
+      Dimensions:
+        - Name: LoadBalancer
+          Value: !ImportValue balanceador-generacion-dorada-ALBFullName
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 5
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+  # -------------------------------------------------------------------
+  # 3. ALARMA CLOUDWATCH: ALMACENAMIENTO LIBRE EN RDS POSTGRESQL
+  # Se activa si FreeStorageSpace cae por debajo de 2 GB (2,000,000,000 bytes).
+  # -------------------------------------------------------------------
+  RDSLowStorageAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: Alarma-RDS-EspacioBajo-GeneracionDorada
+      AlarmDescription: "Alerta critica: El espacio libre en RDS PostgreSQL es menor a 2 GB"
+      Namespace: AWS/RDS
+      MetricName: FreeStorageSpace
+      Dimensions:
+        - Name: DBInstanceIdentifier
+          Value: !ImportValue base-datos-generacion-dorada-DBInstanceId
+      Statistic: Minimum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 2000000000
+      ComparisonOperator: LessThanThreshold
+      TreatMissingData: missing
+
+  # -------------------------------------------------------------------
+  # 4. ALARMA CLOUDWATCH: SATURACION DE CONEXIONES EN RDS POSTGRESQL
+  # Se activa si DatabaseConnections supera 80 conexiones activas (~80%
+  # del limite en instancias micro/t4g.micro).
+  # -------------------------------------------------------------------
+  RDSHighConnectionsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: Alarma-RDS-ConexionesAltas-GeneracionDorada
+      AlarmDescription: "Alerta preventiva: RDS supera las 80 conexiones simultaneas (>80% capacidad)"
+      Namespace: AWS/RDS
+      MetricName: DatabaseConnections
+      Dimensions:
+        - Name: DBInstanceIdentifier
+          Value: !ImportValue base-datos-generacion-dorada-DBInstanceId
+      Statistic: Average
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 80
+      ComparisonOperator: GreaterThanThreshold
+      TreatMissingData: notBreaching
+
+# =====================================================================
+# SALIDAS (Outputs)
+# =====================================================================
+Outputs:
+  DashboardName:
+    Description: Nombre del Dashboard de Observabilidad en CloudWatch
+    Value: !Ref GeneracionDoradaDashboard
+
+  ALB5XXAlarmArn:
+    Description: Nombre de la alarma de errores 5XX del ALB
+    Value: !Ref ALB5XXErrorsAlarm
+
+  RDSStorageAlarmArn:
+    Description: Nombre de la alarma de almacenamiento bajo en RDS
+    Value: !Ref RDSLowStorageAlarm
+
+  RDSConnectionsAlarmArn:
+    Description: Nombre de la alarma de conexiones altas en RDS
+    Value: !Ref RDSHighConnectionsAlarm

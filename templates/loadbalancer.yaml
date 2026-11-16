@@ -1,18 +1,37 @@
 AWSTemplateFormatVersion: "2010-09-09"
 Description: >
-  Infraestructura de Balanceo de Carga desacoplada (Application Load Balancer, Target Group
-  y Listener HTTP 80) para La Generacion Dorada.
+  Infraestructura de Balanceo de Carga desacoplada con HTTPS y Certificado ACM
+  automatizado (Application Load Balancer, Target Group, Certificado SSL/TLS,
+  Listener HTTPS 443 y Redireccion HTTP 80 a 443) para La Generacion Dorada.
 
 # =====================================================================
 # RECURSOS (Resources)
 # Consume unicamente la VPC y subredes publicas de 'red-generacion-dorada'
 # y el Security Group del ALB de 'seguridad-nat-generacion-dorada'.
-# No depende de la instancia EC2 para evitar acoplamiento circular.
 # =====================================================================
 Resources:
 
   # -------------------------------------------------------------------
-  # 1. TARGET GROUP DESACOPLADO (tg-app-srv)
+  # 1. CERTIFICADO SSL/TLS EN AWS CERTIFICATE MANAGER (ACM)
+  # Solicita el certificado para el dominio principal y subdominios (*).
+  # Nota: Al usar un proveedor DNS externo (Cloudflare, fuera de Route 53),
+  # no se incluye HostedZoneId. CloudFormation creara el certificado en
+  # estado PENDING_VALIDATION y esperara automaticamente hasta que agregues
+  # el registro CNAME de validacion en Cloudflare (con Proxy desactivado / DNS Only).
+  # -------------------------------------------------------------------
+  MiCertificadoACM:
+    Type: AWS::CertificateManager::Certificate
+    Properties:
+      DomainName: colegio-generaciondorada.com
+      SubjectAlternativeNames:
+        - "*.colegio-generaciondorada.com"
+      ValidationMethod: DNS
+      Tags:
+        - Key: Name
+          Value: cert-generaciondorada
+
+  # -------------------------------------------------------------------
+  # 2. TARGET GROUP DESACOPLADO (tg-app-srv)
   # Se crea vacio (sin propiedad 'Targets') para que las instancias EC2
   # puedan crearse, actualizarse o reemplazarse libremente y registrarse
   # dinamicamente en el puerto 80.
@@ -35,7 +54,7 @@ Resources:
           Value: tg-app-srv
 
   # -------------------------------------------------------------------
-  # 2. APPLICATION LOAD BALANCER (alb-generaciondorada)
+  # 3. APPLICATION LOAD BALANCER (alb-generaciondorada)
   # Balanceador publico (internet-facing) desplegado en las dos subredes
   # publicas (us-east-1a y us-east-1b) y protegido por el SG del ALB.
   # -------------------------------------------------------------------
@@ -56,9 +75,9 @@ Resources:
           Value: alb-generaciondorada
 
   # -------------------------------------------------------------------
-  # 3. LISTENER HTTP (Puerto 80)
-  # Escucha peticiones entrantes en el puerto 80 del ALB y las reenvia
-  # por defecto al Target Group 'tg-app-srv'.
+  # 4. LISTENER HTTP (Puerto 80) -> Redireccion permanente (301) a HTTPS
+  # Redirige automaticamente cualquier peticion en texto plano (80)
+  # hacia el puerto seguro 443 (HTTPS) cumpliendo TR-H04.
   # -------------------------------------------------------------------
   ALBHttpListener:
     Type: AWS::ElasticLoadBalancingV2::Listener
@@ -67,13 +86,33 @@ Resources:
       Port: 80
       Protocol: HTTP
       DefaultActions:
+        - Type: redirect
+          RedirectConfig:
+            Protocol: HTTPS
+            Port: "443"
+            StatusCode: HTTP_301
+
+  # -------------------------------------------------------------------
+  # 5. LISTENER HTTPS (Puerto 443) -> Forward al Target Group
+  # Termina TLS usando el certificado de ACM creado arriba y reenvia
+  # el trafico al Target Group 'tg-app-srv'.
+  # -------------------------------------------------------------------
+  ALBHttpsListener:
+    Type: AWS::ElasticLoadBalancingV2::Listener
+    Properties:
+      LoadBalancerArn: !Ref ApplicationLoadBalancer
+      Port: 443
+      Protocol: HTTPS
+      Certificates:
+        - CertificateArn: !Ref MiCertificadoACM
+      DefaultActions:
         - Type: forward
           TargetGroupArn: !Ref AppTargetGroup
 
 # =====================================================================
 # SALIDAS (Outputs)
 # Exporta el ARN del Target Group (para que Computo se registre en el)
-# y el DNS publico del Application Load Balancer.
+# y el DNS/URL HTTPS del Application Load Balancer.
 # =====================================================================
 Outputs:
   AppTargetGroupArn:
@@ -82,12 +121,24 @@ Outputs:
     Export:
       Name: !Sub "${AWS::StackName}-TargetGroupArn"
 
+  CertificateArn:
+    Description: ARN del Certificado SSL/TLS emitido en ACM
+    Value: !Ref MiCertificadoACM
+    Export:
+      Name: !Sub "${AWS::StackName}-CertificateArn"
+
   ALBDNSName:
     Description: Nombre DNS publico del Application Load Balancer
     Value: !GetAtt ApplicationLoadBalancer.DNSName
     Export:
       Name: !Sub "${AWS::StackName}-ALBDNSName"
 
+  ALBFullName:
+    Description: Nombre completo del ALB (formato app/nombre/id) requerido por CloudWatch Metrics
+    Value: !GetAtt ApplicationLoadBalancer.LoadBalancerFullName
+    Export:
+      Name: !Sub "${AWS::StackName}-ALBFullName"
+
   ALBUrl:
-    Description: URL publica de acceso al sistema
-    Value: !Sub "http://${ApplicationLoadBalancer.DNSName}"
+    Description: URL publica de acceso seguro (HTTPS) al sistema
+    Value: !Sub "https://${ApplicationLoadBalancer.DNSName}"

@@ -60,6 +60,12 @@ Resources:
 # el backend en la instancia EC2 pueda conectarse (ej. DATABASE_URL).
 # =====================================================================
 Outputs:
+  DBInstanceId:
+    Description: Identificador de la instancia RDS PostgreSQL para CloudWatch
+    Value: !Ref GeneracionDoradaDB
+    Export:
+      Name: !Sub "${AWS::StackName}-DBInstanceId"
+
   DBEndpointAddress:
     Description: Direccion (Endpoint/Host) de la base de datos RDS PostgreSQL
     Value: !GetAtt GeneracionDoradaDB.Endpoint.Address
