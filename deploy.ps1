@@ -262,6 +262,47 @@ function Deploy-CloudFormationStack {
     return "UPDATED"
 }
 
+function Ensure-ComputeKeyPair {
+    param([string]$TemplatePath)
+
+    $content = Get-Content -Path $TemplatePath -Raw
+    if ($content -match "(?m)^\s*KeyName\s*:\s*['""]?([A-Za-z0-9_.-]+)['""]?\s*$") {
+        $keyName = $Matches[1]
+    } elseif ($content -match "(?ms)KeyName\s*:.*?Default\s*:\s*['""]?([A-Za-z0-9_.-]+)['""]?\s*$") {
+        $keyName = $Matches[1]
+    } else {
+        throw "No se pudo determinar el nombre del Key Pair desde el template: $TemplatePath"
+    }
+
+    if ($DryRun) {
+        Write-Host " -> [DryRun] Se omite verificacion/creacion del Key Pair '$keyName'." -ForegroundColor Magenta
+        return
+    }
+
+    $PrevEA = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    aws ec2 describe-key-pairs --key-names $keyName --region $Region >$null 2>&1
+    $existsCode = $LASTEXITCODE
+    $ErrorActionPreference = $PrevEA
+
+    if ($existsCode -eq 0) {
+        return
+    }
+
+    $sshDir  = Join-Path $env:USERPROFILE ".ssh-gd"
+    $pemPath = Join-Path $sshDir "$keyName.pem"
+    New-Item -ItemType Directory -Path $sshDir -Force | Out-Null
+
+    Write-Host " -> Key Pair '$keyName' no existe en AWS. Creandolo y guardando llave en '$pemPath'..." -ForegroundColor Cyan
+    $keyMaterial = (aws ec2 create-key-pair --key-name $keyName --query "KeyMaterial" --output text --region $Region) | Out-String
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($keyMaterial)) {
+        throw "Fallo la creacion del Key Pair '$keyName' en AWS."
+    }
+
+    [System.IO.File]::WriteAllText($pemPath, $keyMaterial, (New-Object System.Text.UTF8Encoding $false))
+    Write-Host " -> Key Pair '$keyName' creado y guardado fuera del repo en '$pemPath'." -ForegroundColor Green
+}
+
 function Publish-BootstrapArtifacts {
     param([string]$BucketName)
 
@@ -336,6 +377,10 @@ foreach ($stackDef in $StackDefinitions) {
         Write-Host " [i] Nota: loadbalancer.yaml gestiona MiCertificadoACM. Si el certificado aun no esta validado, CloudFormation esperara el CNAME en Cloudflare." -ForegroundColor Magenta
     }
 
+    if ($stackDef.Key -eq "compute") {
+        Ensure-ComputeKeyPair -TemplatePath $stackDef.Template
+    }
+
     $result = Deploy-CloudFormationStack -Key $stackDef.Key -StackName $stackDef.StackName -TemplatePath $stackDef.Template
 
     # Acciones posteriores al stack de storage (o antes de compute): asegurar artefactos en S3
@@ -353,7 +398,7 @@ foreach ($stackDef in $StackDefinitions) {
         $tgArn  = Get-StackOutput -StackName "balanceador-generacion-dorada" -OutputKey "AppTargetGroupArn"
         $instId = Get-StackOutput -StackName "computo-generacion-dorada" -OutputKey "InstanceId"
         if ($tgArn -and $instId) {
-            aws elbv2 register-targets --target-group-arn $tgArn --targets Id=$instId,Port=80 --region $Region
+            aws elbv2 register-targets --target-group-arn $tgArn --targets "Id=$instId,Port=80" --region $Region
             if ($LASTEXITCODE -ne 0) {
                 throw "Fallo el registro de la instancia '$instId' en el Target Group '$tgArn'."
             }
