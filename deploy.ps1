@@ -33,6 +33,9 @@
 
 .PARAMETER Cloudflare
     Automatiza la validacion DNS del certificado ACM y la creacion del registro CNAME raiz en Cloudflare.
+
+.PARAMETER Runners
+    Automatiza la descarga, instalacion y registro de los 2 Self-Hosted Runners de GitHub Actions en la EC2 via SSM.
 #>
 
 param(
@@ -42,7 +45,8 @@ param(
     [string[]]$Stacks = @("network", "security-nat", "storage", "database", "loadbalancer", "compute", "observability"),
     [switch]$DryRun,
     [switch]$AllowReplacement,
-    [switch]$Cloudflare
+    [switch]$Cloudflare,
+    [switch]$Runners
 )
 
 $ErrorActionPreference = "Stop"
@@ -375,6 +379,20 @@ if ($Cloudflare) {
     Write-Host " -> Acceso a Cloudflare verificado (Zona: $CfZoneName) en $($cfInitTimer.Elapsed.ToString('mm\:ss\.fff'))." -ForegroundColor Green
 }
 
+$RunnersPhaseDuration = $null
+if ($Runners) {
+    $RunnersScriptPath = Join-Path $ScriptsDir "github-runners.ps1"
+    if (-not (Test-Path $RunnersScriptPath)) {
+        throw "No se encontro el script de GitHub Runners en: $RunnersScriptPath"
+    }
+    $ghInitTimer = [System.Diagnostics.Stopwatch]::StartNew()
+    . $RunnersScriptPath
+    Write-Host "`n[0.2] Verificando acceso y permisos admin en GitHub CLI ('gh')..." -ForegroundColor Yellow
+    [void](Test-GitHubRunnerAccess)
+    $ghInitTimer.Stop()
+    Write-Host " -> Acceso a GitHub y permisos admin verificados en $($ghInitTimer.Elapsed.ToString('mm\:ss\.fff'))." -ForegroundColor Green
+}
+
 $ExecutionSummary = @()
 
 foreach ($stackDef in $StackDefinitions) {
@@ -454,6 +472,24 @@ foreach ($stackDef in $StackDefinitions) {
         }
     }
 
+    # Accion posterior a compute con -Runners: registrar los 2 Self-Hosted Runners de GitHub Actions via SSM
+    if ($stackDef.Key -eq "compute" -and $Runners) {
+        if ($DryRun) {
+            Write-Host " -> [DryRun] Se omite el registro de GitHub Actions Runners en la EC2 (acceso ya validado)." -ForegroundColor Magenta
+            $RunnersPhaseDuration = "00:00:00 (DRY_RUN)"
+        } else {
+            $runnersPhaseTimer = [System.Diagnostics.Stopwatch]::StartNew()
+            $runnerInstId = Get-StackOutput -StackName $stackDef.StackName -OutputKey "InstanceId"
+            if ([string]::IsNullOrWhiteSpace($runnerInstId)) {
+                throw "No se pudo obtener el output 'InstanceId' del stack '$($stackDef.StackName)' para registrar los runners."
+            }
+            [void](Register-AllRunners -TargetInstanceId $runnerInstId -AwsRegion $Region)
+            $runnersPhaseTimer.Stop()
+            $RunnersPhaseDuration = $runnersPhaseTimer.Elapsed.ToString("hh\:mm\:ss\.fff")
+            Write-Host " -> [Runners] Fase completa de registro de runners finalizada en $RunnersPhaseDuration." -ForegroundColor Green
+        }
+    }
+
     $ExecutionSummary += [PSCustomObject]@{
         Orden     = $ExecutionSummary.Count + 1
         Clave     = $stackDef.Key
@@ -487,6 +523,10 @@ $FinalTable = foreach ($row in $ExecutionSummary) {
 }
 
 $FinalTable | Format-Table -AutoSize | Out-Host
+
+if ($null -ne $RunnersPhaseDuration) {
+    Write-Host " Fase GitHub Runners : $RunnersPhaseDuration" -ForegroundColor Green
+}
 
 $AlbDns = Get-StackOutput -StackName "balanceador-generacion-dorada" -OutputKey "ALBDNSName"
 if ($AlbDns) {
