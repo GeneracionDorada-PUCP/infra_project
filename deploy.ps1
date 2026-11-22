@@ -36,6 +36,9 @@
 
 .PARAMETER Runners
     Automatiza la descarga, instalacion y registro de los 2 Self-Hosted Runners de GitHub Actions en la EC2 via SSM.
+
+.PARAMETER Database
+    Automatiza el export fresco de la base de desarrollo, la creacion/actualizacion del secreto en Secrets Manager y el restore en RDS via tunel SSM.
 #>
 
 param(
@@ -46,7 +49,8 @@ param(
     [switch]$DryRun,
     [switch]$AllowReplacement,
     [switch]$Cloudflare,
-    [switch]$Runners
+    [switch]$Runners,
+    [switch]$Database
 )
 
 $ErrorActionPreference = "Stop"
@@ -393,6 +397,33 @@ if ($Runners) {
     Write-Host " -> Acceso a GitHub y permisos admin verificados en $($ghInitTimer.Elapsed.ToString('mm\:ss\.fff'))." -ForegroundColor Green
 }
 
+$DbExportDuration  = $null
+$DbSecretDuration  = $null
+$DbRestoreDuration = $null
+$FreshDumpPath     = ""
+$SecretEnsured     = $false
+if ($Database) {
+    $DbScriptPath = Join-Path $ScriptsDir "database-restore.ps1"
+    if (-not (Test-Path $DbScriptPath)) {
+        throw "No se encontro el script de Base de Datos en: $DbScriptPath"
+    }
+    . $DbScriptPath
+    Write-Host "`n[0.3] Verificando prerrequisitos de Base de Datos (PostgreSQL 18+, SSM Plugin, AWS CLI)..." -ForegroundColor Yellow
+    $dbExportTimer = [System.Diagnostics.Stopwatch]::StartNew()
+    if ($DryRun) {
+        [void](Test-DatabasePrereqs -AwsRegion $Region)
+        $dbExportTimer.Stop()
+        $DbExportDuration = "00:00:00 (DRY_RUN)"
+        Write-Host " -> [DryRun] Prerrequisitos verificados en $($dbExportTimer.Elapsed.ToString('mm\:ss\.fff')) (se omite Export-DevDatabaseDump)." -ForegroundColor Magenta
+    } else {
+        [void](Test-DatabasePrereqs -AwsRegion $Region -RequireDevUrl)
+        $FreshDumpPath = Export-DevDatabaseDump
+        $dbExportTimer.Stop()
+        $DbExportDuration = $dbExportTimer.Elapsed.ToString("hh\:mm\:ss\.fff")
+        Write-Host " -> Export fresco de desarrollo completado en $DbExportDuration." -ForegroundColor Green
+    }
+}
+
 $ExecutionSummary = @()
 
 foreach ($stackDef in $StackDefinitions) {
@@ -413,6 +444,18 @@ foreach ($stackDef in $StackDefinitions) {
     }
 
     if ($stackDef.Key -eq "compute") {
+        if ($Database -and -not $SecretEnsured) {
+            if ($DryRun) {
+                Write-Host " -> [DryRun] Se omite Ensure-DeploymentSecret antes de compute." -ForegroundColor Magenta
+                $DbSecretDuration = "00:00:00 (DRY_RUN)"
+            } else {
+                $secTimer = [System.Diagnostics.Stopwatch]::StartNew()
+                [void](Ensure-DeploymentSecret -AwsRegion $Region)
+                $secTimer.Stop()
+                $DbSecretDuration = $secTimer.Elapsed.ToString("hh\:mm\:ss\.fff")
+            }
+            $SecretEnsured = $true
+        }
         Ensure-ComputeKeyPair -TemplatePath $stackDef.Template
     }
 
@@ -454,6 +497,20 @@ foreach ($stackDef in $StackDefinitions) {
         Publish-BootstrapArtifacts -BucketName $BucketName
     }
 
+    # Accion justo despues del stack database y antes de compute con -Database: crear/actualizar secreto en Secrets Manager
+    if ($stackDef.Key -eq "database" -and $Database -and -not $SecretEnsured) {
+        if ($DryRun) {
+            Write-Host " -> [DryRun] Se omite Ensure-DeploymentSecret tras database." -ForegroundColor Magenta
+            $DbSecretDuration = "00:00:00 (DRY_RUN)"
+        } else {
+            $secTimer = [System.Diagnostics.Stopwatch]::StartNew()
+            [void](Ensure-DeploymentSecret -AwsRegion $Region)
+            $secTimer.Stop()
+            $DbSecretDuration = $secTimer.Elapsed.ToString("hh\:mm\:ss\.fff")
+        }
+        $SecretEnsured = $true
+    }
+
     # Si el usuario filtro solo 'compute' sin 'storage', asegurar igualmente que los artefactos esten en S3 antes de compute
     if ($stackDef.Key -eq "compute" -and -not (($Stacks -contains "storage") -or ($Stacks -contains "storage-generacion-dorada"))) {
         Publish-BootstrapArtifacts -BucketName $BucketName
@@ -469,6 +526,24 @@ foreach ($stackDef in $StackDefinitions) {
                 throw "Fallo el registro de la instancia '$instId' en el Target Group '$tgArn'."
             }
             Write-Host " -> Instancia EC2 ($instId) registrada en el Target Group (Puerto 80)." -ForegroundColor Green
+        }
+    }
+
+    # Accion posterior a compute con -Database: abrir tunel SSM y restaurar dump en la RDS nueva
+    if ($stackDef.Key -eq "compute" -and $Database) {
+        if ($DryRun) {
+            Write-Host " -> [DryRun] Se omite Invoke-DatabaseBootstrap (tunel SSM y pg_restore)." -ForegroundColor Magenta
+            $DbRestoreDuration = "00:00:00 (DRY_RUN)"
+        } else {
+            $dbRestTimer = [System.Diagnostics.Stopwatch]::StartNew()
+            $dbInstId = Get-StackOutput -StackName $stackDef.StackName -OutputKey "InstanceId"
+            if ([string]::IsNullOrWhiteSpace($dbInstId)) {
+                throw "No se pudo obtener el output 'InstanceId' del stack '$($stackDef.StackName)' para abrir el tunel SSM."
+            }
+            [void](Invoke-DatabaseBootstrap -TargetInstanceId $dbInstId -TargetDumpPath $FreshDumpPath -AwsRegion $Region)
+            $dbRestTimer.Stop()
+            $DbRestoreDuration = $dbRestTimer.Elapsed.ToString("hh\:mm\:ss\.fff")
+            Write-Host " -> [Database] Fase Invoke-DatabaseBootstrap completada en $DbRestoreDuration." -ForegroundColor Green
         }
     }
 
@@ -524,6 +599,15 @@ $FinalTable = foreach ($row in $ExecutionSummary) {
 
 $FinalTable | Format-Table -AutoSize | Out-Host
 
+if ($null -ne $DbExportDuration) {
+    Write-Host " Fase DB Export      : $DbExportDuration" -ForegroundColor Green
+}
+if ($null -ne $DbSecretDuration) {
+    Write-Host " Fase DB Secret      : $DbSecretDuration" -ForegroundColor Green
+}
+if ($null -ne $DbRestoreDuration) {
+    Write-Host " Fase DB Restore     : $DbRestoreDuration" -ForegroundColor Green
+}
 if ($null -ne $RunnersPhaseDuration) {
     Write-Host " Fase GitHub Runners : $RunnersPhaseDuration" -ForegroundColor Green
 }
