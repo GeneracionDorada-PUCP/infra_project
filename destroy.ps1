@@ -266,11 +266,11 @@ function Show-FailedStackEvents {
 $TotalTimer = [System.Diagnostics.Stopwatch]::StartNew()
 $Results = @()
 
-foreach ($target in $TargetStacks) {
-    $stackName = $target.StackName
+foreach ($stackItem in $TargetStacks) {
+    $stackName = $stackItem.StackName
 
-    if (-not $target.Exists) {
-        Write-Host "`n[$($target.Key)] El stack '$stackName' no existe en la cuenta. Omitiendo..." -ForegroundColor Gray
+    if (-not $stackItem.Exists) {
+        Write-Host "`n[$($stackItem.Key)] El stack '$stackName' no existe en la cuenta. Omitiendo..." -ForegroundColor Gray
         if ($stackName -eq "balanceador-generacion-dorada" -and $Cloudflare) {
             Write-Host " -> [Cloudflare] [AVISO] El stack 'balanceador-generacion-dorada' no existe; no se pueden verificar los registros de esta cuenta y se omite la limpieza en Cloudflare." -ForegroundColor Yellow
         }
@@ -283,7 +283,7 @@ foreach ($target in $TargetStacks) {
     }
 
     $StackTimer = [System.Diagnostics.Stopwatch]::StartNew()
-    Write-Host "`n[$($target.Key)] Eliminando stack '$stackName'..." -ForegroundColor Yellow
+    Write-Host "`n[$($stackItem.Key)] Eliminando stack '$stackName'..." -ForegroundColor Yellow
 
     # Antes de borrar balanceador-generacion-dorada con -Cloudflare, capturar su ALBDNSName y el CNAME de validacion ACM
     $cfAlbDnsName    = $null
