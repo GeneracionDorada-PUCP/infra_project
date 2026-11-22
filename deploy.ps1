@@ -39,6 +39,12 @@
 
 .PARAMETER Database
     Automatiza el export fresco de la base de desarrollo, la creacion/actualizacion del secreto en Secrets Manager y el restore en RDS via tunel SSM.
+
+.PARAMETER Pipelines
+    Automatiza el disparo secuencial de los workflows deploy.yml (backend y frontend) y la verificacion Smoke Test HTTPS.
+
+.PARAMETER Domain
+    Dominio publico para el Smoke Test HTTPS (opcional; si se usa -Cloudflare, toma automaticamente el nombre de la zona).
 #>
 
 param(
@@ -50,7 +56,9 @@ param(
     [switch]$AllowReplacement,
     [switch]$Cloudflare,
     [switch]$Runners,
-    [switch]$Database
+    [switch]$Database,
+    [switch]$Pipelines,
+    [string]$Domain = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -370,6 +378,10 @@ if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($AccountId)) {
 $BucketName = "infra-generacion-dorada-$AccountId"
 Write-Host " -> Cuenta AWS: $AccountId | Region: $Region | Bucket: $BucketName" -ForegroundColor Green
 
+# Preservar parametros de deploy.ps1 antes de hacer dot-source (los bloques param() de los scripts pisan $Region y $Domain)
+$DeployBoundRegion = $Region
+$DeployBoundDomain = $Domain
+
 if ($Cloudflare) {
     $CfScriptPath = Join-Path $ScriptsDir "cloudflare-dns.ps1"
     if (-not (Test-Path $CfScriptPath)) {
@@ -377,6 +389,8 @@ if ($Cloudflare) {
     }
     $cfInitTimer = [System.Diagnostics.Stopwatch]::StartNew()
     . $CfScriptPath
+    # Restaurar $Region y $Domain porque el bloque param() del script cargado por dot-source pisa las variables del ambito actual
+    $Region = $DeployBoundRegion; $Domain = $DeployBoundDomain
     Write-Host "`n[0.1] Verificando acceso a Cloudflare API..." -ForegroundColor Yellow
     $CfZoneName = Test-CloudflareAccess
     $cfInitTimer.Stop()
@@ -391,6 +405,8 @@ if ($Runners) {
     }
     $ghInitTimer = [System.Diagnostics.Stopwatch]::StartNew()
     . $RunnersScriptPath
+    # Restaurar $Region y $Domain porque el bloque param() del script cargado por dot-source pisa las variables del ambito actual
+    $Region = $DeployBoundRegion; $Domain = $DeployBoundDomain
     Write-Host "`n[0.2] Verificando acceso y permisos admin en GitHub CLI ('gh')..." -ForegroundColor Yellow
     [void](Test-GitHubRunnerAccess)
     $ghInitTimer.Stop()
@@ -408,6 +424,8 @@ if ($Database) {
         throw "No se encontro el script de Base de Datos en: $DbScriptPath"
     }
     . $DbScriptPath
+    # Restaurar $Region y $Domain porque el bloque param() del script cargado por dot-source pisa las variables del ambito actual
+    $Region = $DeployBoundRegion; $Domain = $DeployBoundDomain
     Write-Host "`n[0.3] Verificando prerrequisitos de Base de Datos (PostgreSQL 18+, SSM Plugin, AWS CLI)..." -ForegroundColor Yellow
     $dbExportTimer = [System.Diagnostics.Stopwatch]::StartNew()
     if ($DryRun) {
@@ -421,6 +439,25 @@ if ($Database) {
         $dbExportTimer.Stop()
         $DbExportDuration = $dbExportTimer.Elapsed.ToString("hh\:mm\:ss\.fff")
         Write-Host " -> Export fresco de desarrollo completado en $DbExportDuration." -ForegroundColor Green
+    }
+}
+
+$PipelinesResult = $null
+if ($Pipelines) {
+    $PipelinesScriptPath = Join-Path $ScriptsDir "pipelines.ps1"
+    if (-not (Test-Path $PipelinesScriptPath)) {
+        throw "No se encontro el script de Pipelines en: $PipelinesScriptPath"
+    }
+    $pipeInitTimer = [System.Diagnostics.Stopwatch]::StartNew()
+    . $PipelinesScriptPath
+    # Restaurar $Region y $Domain porque el bloque param() del script cargado por dot-source pisa las variables del ambito actual
+    $Region = $DeployBoundRegion; $Domain = $DeployBoundDomain
+    Write-Host "`n[0.4] Verificando acceso a GitHub y disparador 'workflow_dispatch' en deploy.yml (main)..." -ForegroundColor Yellow
+    [void](Test-PipelinesAccess)
+    $pipeInitTimer.Stop()
+    Write-Host " -> Workflows deploy.yml (main) verificados en $($pipeInitTimer.Elapsed.ToString('mm\:ss\.fff'))." -ForegroundColor Green
+    if (-not $Runners) {
+        Write-Host " -> [AVISO] Se activo -Pipelines sin -Runners: los self-hosted runners deben estar ya en linea en la EC2." -ForegroundColor Yellow
     }
 }
 
@@ -573,6 +610,30 @@ foreach ($stackDef in $StackDefinitions) {
     }
 }
 
+# Accion final post-stacks con -Pipelines: disparar workflows deploy.yml (backend y frontend) y ejecutar Smoke Test HTTPS
+if ($Pipelines) {
+    $effectiveDomain = if (-not [string]::IsNullOrWhiteSpace($Domain)) {
+        $Domain.Trim()
+    } elseif ($Cloudflare -and (-not [string]::IsNullOrWhiteSpace($CfZoneName))) {
+        $CfZoneName.Trim()
+    } else {
+        ""
+    }
+
+    Write-Host "`n[pipelines] Iniciando fase de despliegue de aplicaciones y Smoke Test..." -ForegroundColor Yellow
+    if ($DryRun) {
+        Write-Host " -> [DryRun] Se omite Invoke-AllPipelines (workflows deploy.yml ya validados; Dominio efectivo: '$(if ($effectiveDomain) { $effectiveDomain } else { '<ninguno>' })')." -ForegroundColor Magenta
+        $PipelinesResult = [PSCustomObject]@{
+            BackendDuration  = "00:00:00 (DRY_RUN)"
+            FrontendDuration = "00:00:00 (DRY_RUN)"
+            SmokeDuration    = "00:00:00 (DRY_RUN)"
+            TotalDuration    = "00:00:00 (DRY_RUN)"
+        }
+    } else {
+        $PipelinesResult = Invoke-AllPipelines -TargetDomain $effectiveDomain
+    }
+}
+
 # =====================================================================
 # 4. RESUMEN FINAL DE ESTADO DE STACKS
 # =====================================================================
@@ -610,6 +671,12 @@ if ($null -ne $DbRestoreDuration) {
 }
 if ($null -ne $RunnersPhaseDuration) {
     Write-Host " Fase GitHub Runners : $RunnersPhaseDuration" -ForegroundColor Green
+}
+if ($null -ne $PipelinesResult) {
+    Write-Host " Pipeline Backend    : $($PipelinesResult.BackendDuration)" -ForegroundColor Green
+    Write-Host " Pipeline Frontend   : $($PipelinesResult.FrontendDuration)" -ForegroundColor Green
+    Write-Host " Smoke Test HTTPS    : $($PipelinesResult.SmokeDuration)" -ForegroundColor Green
+    Write-Host " Fase Pipelines Total: $($PipelinesResult.TotalDuration)" -ForegroundColor Green
 }
 
 $AlbDns = Get-StackOutput -StackName "balanceador-generacion-dorada" -OutputKey "ALBDNSName"
