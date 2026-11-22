@@ -4,7 +4,7 @@
 
 .DESCRIPTION
     Puede cargarse mediante dot-sourcing (. .\scripts\cloudflare-dns.ps1) sin ejecutar logica suelta,
-    o invocarse directamente pasando el parametro -Action (TestAccess | UpsertCname | UpsertRoot).
+    o invocarse directamente pasando el parametro -Action (TestAccess | UpsertCname | UpsertRoot | RemoveCname).
 
     Requiere las variables de entorno:
     - CLOUDFLARE_API_TOKEN
@@ -12,7 +12,7 @@
 #>
 
 param(
-    [ValidateSet("", "TestAccess", "UpsertCname", "UpsertRoot")]
+    [ValidateSet("", "TestAccess", "UpsertCname", "UpsertRoot", "RemoveCname")]
     [string]$Action = "",
     [string]$Name = "",
     [string]$Target = "",
@@ -158,6 +158,46 @@ function Set-CloudflareRootAlias {
     return (Set-CloudflareCname -Name $zoneName -Target $Target)
 }
 
+function Remove-CloudflareCname {
+    param(
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][string]$ExpectedTarget
+    )
+
+    if ([string]::IsNullOrWhiteSpace($env:CLOUDFLARE_API_TOKEN) -or [string]::IsNullOrWhiteSpace($env:CLOUDFLARE_ZONE_ID)) {
+        throw "Faltan variables de entorno requeridas: CLOUDFLARE_API_TOKEN y/o CLOUDFLARE_ZONE_ID."
+    }
+
+    $zoneId              = $env:CLOUDFLARE_ZONE_ID.Trim()
+    $cleanName           = $Name.Trim().TrimEnd('.')
+    $cleanExpectedTarget = $ExpectedTarget.Trim().TrimEnd('.')
+
+    if ([string]::IsNullOrWhiteSpace($cleanName) -or [string]::IsNullOrWhiteSpace($cleanExpectedTarget)) {
+        throw "Remove-CloudflareCname requiere valores no vacios para -Name y -ExpectedTarget."
+    }
+
+    $encodedName = [System.Uri]::EscapeDataString($cleanName)
+    $listResp = Invoke-CloudflareApi -Method "GET" -Endpoint "/zones/$zoneId/dns_records?type=CNAME&name=$encodedName"
+
+    $existing = @($listResp.result) | Where-Object { $_.name -ieq $cleanName -and $_.type -eq "CNAME" } | Select-Object -First 1
+
+    if ($null -eq $existing) {
+        Write-Host " -> [Cloudflare] El CNAME '$cleanName' no existe en la zona (nada que eliminar)." -ForegroundColor Gray
+        return "NOT_FOUND"
+    }
+
+    $currentContent = ([string]$existing.content).Trim().TrimEnd('.')
+    if ($currentContent -ine $cleanExpectedTarget) {
+        Write-Host " -> [Cloudflare] [AVISO] El CNAME '$cleanName' apunta a '$currentContent' (no coincide con '$cleanExpectedTarget' de esta cuenta). No se modifica." -ForegroundColor Yellow
+        return "SKIPPED_MISMATCH"
+    }
+
+    Write-Host " -> [Cloudflare] Eliminando CNAME '$cleanName' -> '$currentContent' (ID: $($existing.id))..." -ForegroundColor Cyan
+    [void](Invoke-CloudflareApi -Method "DELETE" -Endpoint "/zones/$zoneId/dns_records/$($existing.id)")
+    Write-Host " -> [Cloudflare] Registro CNAME '$cleanName' eliminado exitosamente." -ForegroundColor Green
+    return "DELETED"
+}
+
 function Start-AcmValidationWatcher {
     param(
         [string]$StackName = "balanceador-generacion-dorada",
@@ -251,6 +291,12 @@ if (-not [string]::IsNullOrWhiteSpace($Action)) {
                 throw "La accion 'UpsertRoot' requiere el parametro -Target."
             }
             [void](Set-CloudflareRootAlias -Target $Target)
+        }
+        "RemoveCname" {
+            if ([string]::IsNullOrWhiteSpace($Name) -or [string]::IsNullOrWhiteSpace($Target)) {
+                throw "La accion 'RemoveCname' requiere los parametros -Name y -Target (valor esperado del CNAME)."
+            }
+            [void](Remove-CloudflareCname -Name $Name -ExpectedTarget $Target)
         }
     }
 }

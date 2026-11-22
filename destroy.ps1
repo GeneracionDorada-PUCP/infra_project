@@ -28,6 +28,12 @@
 
 .PARAMETER DeleteSnapshots
     Si se especifica, elimina los snapshots manuales/finales de RDS cuyo DBInstanceIdentifier sea 'db-generaciondorada-01'.
+
+.PARAMETER Cloudflare
+    Si se especifica, elimina en Cloudflare el CNAME raiz (apex) y el CNAME de validacion ACM solo si coinciden con el ALB y el certificado ACM de esta cuenta.
+
+.PARAMETER Runners
+    Si se especifica, elimina en GitHub Actions unicamente los runners 'ec2-backend-<AccountId>' y 'ec2-frontend-<AccountId>' de esta cuenta antes de destruir los stacks.
 #>
 
 param(
@@ -43,7 +49,9 @@ param(
     ),
     [switch]$DeleteKeyPair,
     [switch]$DeleteSecret,
-    [switch]$DeleteSnapshots
+    [switch]$DeleteSnapshots,
+    [switch]$Cloudflare,
+    [switch]$Runners
 )
 
 $ErrorActionPreference = "Stop"
@@ -121,6 +129,12 @@ if ($DeleteSecret) {
 if ($DeleteSnapshots) {
     Write-Host " -> [OPCIONAL ACTIVO] Se eliminaran los snapshots manuales de RDS de: db-generaciondorada-01" -ForegroundColor Magenta
 }
+if ($Cloudflare) {
+    Write-Host " -> [OPCIONAL ACTIVO] Se limpiaran en Cloudflare el CNAME apex y el CNAME de validacion ACM de esta cuenta" -ForegroundColor Magenta
+}
+if ($Runners) {
+    Write-Host " -> [OPCIONAL ACTIVO] Se eliminaran en GitHub Actions los runners: ec2-backend-$AccountId y ec2-frontend-$AccountId" -ForegroundColor Magenta
+}
 
 # ---------------------------------------------------------------------
 # 2. CONFIRMACION ESCRIBIENDO EL ACCOUNT ID
@@ -129,6 +143,44 @@ $Confirmation = Read-Host "Para confirmar el borrado, escribe el AccountId de AW
 if ($Confirmation -ne $AccountId) {
     Write-Host "Confirmacion cancelada (el valor ingresado no coincide con $AccountId). No se borro ningun recurso." -ForegroundColor Yellow
     exit 0
+}
+
+# ---------------------------------------------------------------------
+# 2.5. VALIDACION PREVIA Y LIMPIEZA DE RECURSOS EXTERNOS (-Cloudflare / -Runners)
+# ---------------------------------------------------------------------
+$DestroyBoundRegion = $Region
+$ScriptsDir = Join-Path $PSScriptRoot "scripts"
+$CfZoneName = $null
+
+if ($Cloudflare) {
+    $CfScriptPath = Join-Path $ScriptsDir "cloudflare-dns.ps1"
+    if (-not (Test-Path -LiteralPath $CfScriptPath)) {
+        throw "No se encontro el modulo de Cloudflare en '$CfScriptPath'."
+    }
+    . $CfScriptPath
+    $Region = $DestroyBoundRegion
+
+    Write-Host "`n[Cloudflare] Verificando acceso a Cloudflare API antes de iniciar el borrado..." -ForegroundColor Yellow
+    $CfZoneName = Test-CloudflareAccess
+    Write-Host " -> [Cloudflare] Acceso verificado correctamente (Zona: $CfZoneName)." -ForegroundColor Green
+
+    if ($TargetStacks.StackName -notcontains "balanceador-generacion-dorada") {
+        Write-Host " -> [Cloudflare] [AVISO] El stack 'balanceador-generacion-dorada' no fue incluido en -Stacks; se omitira la limpieza de registros DNS." -ForegroundColor Yellow
+    }
+}
+
+if ($Runners) {
+    $RunnersScriptPath = Join-Path $ScriptsDir "github-runners.ps1"
+    if (-not (Test-Path -LiteralPath $RunnersScriptPath)) {
+        throw "No se encontro el modulo de GitHub Runners en '$RunnersScriptPath'."
+    }
+    . $RunnersScriptPath
+    $Region = $DestroyBoundRegion
+
+    Write-Host "`n[Runners] Verificando acceso y permisos admin en GitHub antes de iniciar el borrado..." -ForegroundColor Yellow
+    [void](Test-GitHubRunnerAccess)
+    Write-Host " -> [Runners] Acceso a GitHub verificado. Eliminando runners de la cuenta $AccountId antes de borrar stacks..." -ForegroundColor Cyan
+    Remove-GitHubRunners -AwsRegion $Region
 }
 
 # ---------------------------------------------------------------------
@@ -219,6 +271,9 @@ foreach ($target in $TargetStacks) {
 
     if (-not $target.Exists) {
         Write-Host "`n[$($target.Key)] El stack '$stackName' no existe en la cuenta. Omitiendo..." -ForegroundColor Gray
+        if ($stackName -eq "balanceador-generacion-dorada" -and $Cloudflare) {
+            Write-Host " -> [Cloudflare] [AVISO] El stack 'balanceador-generacion-dorada' no existe; no se pueden verificar los registros de esta cuenta y se omite la limpieza en Cloudflare." -ForegroundColor Yellow
+        }
         $Results += [PSCustomObject]@{
             StackName = $stackName
             Resultado = "SKIPPED (NOT_FOUND)"
@@ -230,7 +285,72 @@ foreach ($target in $TargetStacks) {
     $StackTimer = [System.Diagnostics.Stopwatch]::StartNew()
     Write-Host "`n[$($target.Key)] Eliminando stack '$stackName'..." -ForegroundColor Yellow
 
-    # Antes de borrar storage-generacion-dorada, vaciar el bucket S3 (incluidas versiones)
+    # Antes de borrar balanceador-generacion-dorada con -Cloudflare, capturar su ALBDNSName y el CNAME de validacion ACM
+    $cfAlbDnsName    = $null
+    $cfAcmCnameName  = $null
+    $cfAcmCnameValue = $null
+    if ($stackName -eq "balanceador-generacion-dorada" -and $Cloudflare) {
+        Write-Host " -> [Cloudflare] Leyendo ALBDNSName y certificado MiCertificadoACM de '$stackName' antes de eliminarlo..." -ForegroundColor Cyan
+        $PrevEA = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        $albDnsRaw = aws cloudformation describe-stacks `
+            --stack-name $stackName `
+            --query "Stacks[0].Outputs[?OutputKey=='ALBDNSName'].OutputValue" `
+            --output text `
+            --region $Region 2>$null
+        $albExit = $LASTEXITCODE
+        $ErrorActionPreference = $PrevEA
+
+        if ($albExit -eq 0 -and -not [string]::IsNullOrWhiteSpace($albDnsRaw) -and $albDnsRaw.Trim() -ne "None") {
+            $cfAlbDnsName = $albDnsRaw.Trim()
+            Write-Host " -> [Cloudflare] DNS del ALB de esta cuenta: $cfAlbDnsName" -ForegroundColor Cyan
+        } else {
+            Write-Host " -> [Cloudflare] [AVISO] No se pudo obtener el output 'ALBDNSName' de '$stackName'." -ForegroundColor Yellow
+        }
+
+        $PrevEA = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        $certPhysRaw = aws cloudformation describe-stack-resources `
+            --stack-name $stackName `
+            --logical-resource-id "MiCertificadoACM" `
+            --query "StackResources[0].PhysicalResourceId" `
+            --output text `
+            --region $Region 2>$null
+        $certPhysExit = $LASTEXITCODE
+        $ErrorActionPreference = $PrevEA
+
+        if ($certPhysExit -eq 0 -and -not [string]::IsNullOrWhiteSpace($certPhysRaw) -and $certPhysRaw.Trim() -ne "None" -and $certPhysRaw.Trim() -like "arn:aws:acm:*") {
+            $certArn = $certPhysRaw.Trim()
+            $PrevEA = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            $certJsonRaw = aws acm describe-certificate `
+                --certificate-arn $certArn `
+                --region $Region `
+                --output json 2>$null
+            $acmExit = $LASTEXITCODE
+            $ErrorActionPreference = $PrevEA
+
+            if ($acmExit -eq 0 -and -not [string]::IsNullOrWhiteSpace($certJsonRaw)) {
+                $certObj = $certJsonRaw | ConvertFrom-Json
+                if ($certObj.Certificate -and $certObj.Certificate.DomainValidationOptions -and $certObj.Certificate.DomainValidationOptions.Count -gt 0) {
+                    $rr = $certObj.Certificate.DomainValidationOptions[0].ResourceRecord
+                    if ($null -ne $rr -and -not [string]::IsNullOrWhiteSpace($rr.Name) -and -not [string]::IsNullOrWhiteSpace($rr.Value)) {
+                        $cfAcmCnameName  = $rr.Name.Trim()
+                        $cfAcmCnameValue = $rr.Value.Trim()
+                        Write-Host " -> [Cloudflare] CNAME de validacion ACM de esta cuenta: $cfAcmCnameName -> $cfAcmCnameValue" -ForegroundColor Cyan
+                    }
+                }
+            }
+        }
+
+        if ([string]::IsNullOrWhiteSpace($cfAcmCnameName) -or [string]::IsNullOrWhiteSpace($cfAcmCnameValue)) {
+            Write-Host " -> [Cloudflare] [AVISO] No se pudo obtener el ResourceRecord CNAME de validacion ACM para 'MiCertificadoACM'." -ForegroundColor Yellow
+        }
+    }
+
+    # Antes de borrar storage-generacion-dorada, vaciar el bucket S3 (incluidas versiones).
+    # Nota: Vaciar y eliminar este bucket tambien borra el ZIP de NSSM y el ZIP de Apache
+    # (ademas de setup-server.ps1); deploy.ps1 los vuelve a subir automaticamente.
     if ($stackName -eq "storage-generacion-dorada") {
         Clear-VersionedS3Bucket -TargetBucket $BucketName
     }
@@ -256,6 +376,21 @@ foreach ($target in $TargetStacks) {
     }
 
     Write-Host " -> Stack '$stackName' eliminado en $elapsedStr." -ForegroundColor Green
+
+    if ($stackName -eq "balanceador-generacion-dorada" -and $Cloudflare) {
+        Write-Host " -> [Cloudflare] Verificando y limpiando registros DNS de esta cuenta en la zona '$CfZoneName'..." -ForegroundColor Cyan
+        if (-not [string]::IsNullOrWhiteSpace($cfAlbDnsName)) {
+            [void](Remove-CloudflareCname -Name $CfZoneName -ExpectedTarget $cfAlbDnsName)
+        } else {
+            Write-Host " -> [Cloudflare] [AVISO] Se omite revision del apex '$CfZoneName' porque no se disponia de ALBDNSName." -ForegroundColor Yellow
+        }
+
+        if (-not [string]::IsNullOrWhiteSpace($cfAcmCnameName) -and -not [string]::IsNullOrWhiteSpace($cfAcmCnameValue)) {
+            [void](Remove-CloudflareCname -Name $cfAcmCnameName -ExpectedTarget $cfAcmCnameValue)
+        } else {
+            Write-Host " -> [Cloudflare] [AVISO] Se omite revision del CNAME de validacion ACM porque no se disponia del ResourceRecord." -ForegroundColor Yellow
+        }
+    }
 
     if ($stackName -eq "base-datos-generacion-dorada" -and $DeleteSnapshots) {
         Write-Host " -> Buscando snapshots manuales de RDS para 'db-generaciondorada-01'..." -ForegroundColor Cyan

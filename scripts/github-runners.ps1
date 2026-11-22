@@ -4,7 +4,7 @@
 
 .DESCRIPTION
     Puede cargarse mediante dot-sourcing (. .\scripts\github-runners.ps1) sin ejecutar logica suelta,
-    o ejecutarse directamente pasando -Action (TestAccess | Register | Status | ValidateScript).
+    o ejecutarse directamente pasando -Action (TestAccess | Register | Status | ValidateScript | RemoveRunners).
 
     Configura dos runners como servicios de Windows (NT AUTHORITY\SYSTEM) con el label 'prod-gd':
     - Backend : C:\actions-runner          -> GeneracionDorada-PUCP/backend_project  (ec2-backend-<AccountId>)
@@ -12,7 +12,7 @@
 #>
 
 param(
-    [ValidateSet("", "TestAccess", "Register", "Status", "ValidateScript")]
+    [ValidateSet("", "TestAccess", "Register", "Status", "ValidateScript", "RemoveRunners")]
     [string]$Action = "",
     [string]$Org = "GeneracionDorada-PUCP",
     [string]$BackendRepo = "backend_project",
@@ -570,6 +570,63 @@ function Register-AllRunners {
     return $totalTimer.Elapsed
 }
 
+function Remove-GitHubRunners {
+    param(
+        [string]$OrgName = $Org,
+        [string]$BackRepo = $BackendRepo,
+        [string]$FrontRepo = $FrontendRepo,
+        [string]$AwsRegion = $Region
+    )
+
+    $accountId = (aws sts get-caller-identity --query "Account" --output text --region $AwsRegion)
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($accountId)) {
+        throw "No se pudo obtener el AccountId de AWS mediante 'aws sts get-caller-identity'."
+    }
+    $accountId = $accountId.Trim()
+
+    $targets = @(
+        @{ Repo = $BackRepo;  RunnerName = "ec2-backend-$accountId" }
+        @{ Repo = $FrontRepo; RunnerName = "ec2-frontend-$accountId" }
+    )
+
+    foreach ($t in $targets) {
+        $repoFull   = "$OrgName/$($t.Repo)"
+        $targetName = $t.RunnerName
+
+        $PrevEA = $ErrorActionPreference
+        $ErrorActionPreference = "Continue"
+        $raw = gh api "repos/$repoFull/actions/runners" 2>$null
+        $listCode = $LASTEXITCODE
+        $ErrorActionPreference = $PrevEA
+
+        if ($listCode -ne 0 -or [string]::IsNullOrWhiteSpace($raw)) {
+            throw "No se pudo listar los runners de '$repoFull' mediante 'gh api'."
+        }
+
+        $data = $raw | ConvertFrom-Json
+        $matches = @($data.runners) | Where-Object { $_.name -eq $targetName }
+
+        if (-not $matches -or $matches.Count -eq 0) {
+            Write-Host " -> [Runners] El runner '$targetName' no existe en '$repoFull' (nada que eliminar)." -ForegroundColor Gray
+            continue
+        }
+
+        foreach ($runner in $matches) {
+            Write-Host " -> [Runners] Eliminando runner '$($runner.name)' (ID: $($runner.id), status: $($runner.status)) de '$repoFull'..." -ForegroundColor Cyan
+            $PrevEA = $ErrorActionPreference
+            $ErrorActionPreference = "Continue"
+            $null = gh api -X DELETE "repos/$repoFull/actions/runners/$($runner.id)" 2>$null
+            $delCode = $LASTEXITCODE
+            $ErrorActionPreference = $PrevEA
+
+            if ($delCode -ne 0) {
+                throw "Fallo la eliminacion del runner '$($runner.name)' (ID: $($runner.id)) en '$repoFull'."
+            }
+            Write-Host " -> [Runners] Runner '$($runner.name)' (ID: $($runner.id)) eliminado de '$repoFull'." -ForegroundColor Green
+        }
+    }
+}
+
 # Ejecucion directa solo cuando se invoca con -Action
 if (-not [string]::IsNullOrWhiteSpace($Action)) {
     $ErrorActionPreference = "Stop"
@@ -581,6 +638,10 @@ if (-not [string]::IsNullOrWhiteSpace($Action)) {
         "Register" {
             [void](Test-GitHubRunnerAccess -OrgName $Org -Repos @($BackendRepo, $FrontendRepo))
             [void](Register-AllRunners -TargetInstanceId $InstanceId -AwsRegion $Region -ForceReconfig:$Force)
+        }
+        "RemoveRunners" {
+            [void](Test-GitHubRunnerAccess -OrgName $Org -Repos @($BackendRepo, $FrontendRepo))
+            Remove-GitHubRunners -OrgName $Org -BackRepo $BackendRepo -FrontRepo $FrontendRepo -AwsRegion $Region
         }
         "Status" {
             [void](Test-GitHubRunnerAccess -OrgName $Org -Repos @($BackendRepo, $FrontendRepo))
