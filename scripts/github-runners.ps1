@@ -294,7 +294,6 @@ function Get-RunnerRemoteCommands {
         '$ProgressPreference = "SilentlyContinue"',
         '[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12',
         '$env:Path = [System.Environment]::GetEnvironmentVariable("Path", "Machine") + ";" + [System.Environment]::GetEnvironmentVariable("Path", "User")',
-        'Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope LocalMachine -Force -ErrorAction SilentlyContinue',
         "`$Folder = '$safeFolder'",
         "`$RepoUrl = '$safeRepoUrl'",
         "`$RunnerName = '$safeName'",
@@ -629,7 +628,7 @@ if (-not [string]::IsNullOrWhiteSpace($Action)) {
                 '$RegToken = ''TOKEN_DE_PRUEBA_123'''
             )
 
-            $actualAssignments = @($cmds[5..12])
+            $actualAssignments = @($cmds[4..11])
             Write-Host "Asignaciones remotas generadas (token enmascarado):" -ForegroundColor Cyan
             foreach ($line in $actualAssignments) {
                 $maskedLine = $line -replace [regex]::Escape($testToken), "***"

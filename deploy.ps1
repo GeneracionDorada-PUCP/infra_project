@@ -361,6 +361,53 @@ function Publish-BootstrapArtifacts {
         }
         Write-Host " -> Artefacto '$ApacheS3Key' subido exitosamente." -ForegroundColor Green
     }
+
+    # 3. Verificar si el ZIP de NSSM ya existe en S3 con head-object
+    $NssmS3Key          = "artifacts/nssm-2.24-101-g897c7ad.zip"
+    $NssmExpectedSha256 = "99F5045FFFBFFB745D67FE3A065A953C4A3D9C253B868892D9B685B0EE7D07B8"
+    $NssmChocoUrl       = "https://community.chocolatey.org/api/v2/package/nssm/2.24.101.20180116"
+
+    $PrevEA = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    aws s3api head-object --bucket $BucketName --key $NssmS3Key --region $Region >$null 2>&1
+    $nssmHeadExitCode = $LASTEXITCODE
+    $ErrorActionPreference = $PrevEA
+
+    if ($nssmHeadExitCode -eq 0) {
+        Write-Host " -> El artefacto '$NssmS3Key' ya existe en S3. Se omite la subida." -ForegroundColor Green
+    } else {
+        $nssmTempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("gd-nssm-" + [guid]::NewGuid().ToString("N"))
+        New-Item -ItemType Directory -Path $nssmTempDir -Force | Out-Null
+        try {
+            $nupkgZipPath    = Join-Path $nssmTempDir "nssm.2.24.101.20180116.zip"
+            $nupkgExtractDir = Join-Path $nssmTempDir "extracted"
+            $innerNssmZip    = Join-Path $nupkgExtractDir "tools\nssm-2.24-101-g897c7ad.zip"
+
+            Write-Host " -> Descargando paquete NSSM desde Chocolatey ($NssmChocoUrl)..." -ForegroundColor Cyan
+            Invoke-WebRequest -Uri $NssmChocoUrl -OutFile $nupkgZipPath -UseBasicParsing -TimeoutSec 60
+
+            Expand-Archive -Path $nupkgZipPath -DestinationPath $nupkgExtractDir -Force
+            if (-not (Test-Path -LiteralPath $innerNssmZip)) {
+                throw "No se encontro 'tools\nssm-2.24-101-g897c7ad.zip' dentro del paquete descargado de Chocolatey."
+            }
+
+            $actualNssmSha256 = (Get-FileHash -LiteralPath $innerNssmZip -Algorithm SHA256).Hash
+            if ($actualNssmSha256 -ne $NssmExpectedSha256) {
+                throw "Verificacion SHA-256 fallida para NSSM (Esperado: $NssmExpectedSha256, Actual: $actualNssmSha256). Se aborta sin subir a S3."
+            }
+
+            Write-Host " -> SHA-256 de NSSM verificado. Subiendo a s3://$BucketName/$NssmS3Key ..." -ForegroundColor Cyan
+            aws s3 cp $innerNssmZip "s3://$BucketName/$NssmS3Key" --region $Region
+            if ($LASTEXITCODE -ne 0) {
+                throw "Fallo la subida del ZIP de NSSM a s3://$BucketName/$NssmS3Key."
+            }
+            Write-Host " -> Artefacto '$NssmS3Key' subido exitosamente." -ForegroundColor Green
+        } finally {
+            if (Test-Path -LiteralPath $nssmTempDir) {
+                Remove-Item -LiteralPath $nssmTempDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
 }
 
 # =====================================================================
