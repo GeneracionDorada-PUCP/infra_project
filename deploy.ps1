@@ -30,6 +30,9 @@
 
 .PARAMETER AllowReplacement
     Permite ejecutar Change Sets en stacks existentes aunque incluyan Replacement = True/Conditional o Action = Remove.
+
+.PARAMETER Cloudflare
+    Automatiza la validacion DNS del certificado ACM y la creacion del registro CNAME raiz en Cloudflare.
 #>
 
 param(
@@ -38,7 +41,8 @@ param(
     [string]$ApacheZipPath = "$env:USERPROFILE\Downloads\httpd-2.4.66-251206-Win64-VS17.zip",
     [string[]]$Stacks = @("network", "security-nat", "storage", "database", "loadbalancer", "compute", "observability"),
     [switch]$DryRun,
-    [switch]$AllowReplacement
+    [switch]$AllowReplacement,
+    [switch]$Cloudflare
 )
 
 $ErrorActionPreference = "Stop"
@@ -358,6 +362,19 @@ if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($AccountId)) {
 $BucketName = "infra-generacion-dorada-$AccountId"
 Write-Host " -> Cuenta AWS: $AccountId | Region: $Region | Bucket: $BucketName" -ForegroundColor Green
 
+if ($Cloudflare) {
+    $CfScriptPath = Join-Path $ScriptsDir "cloudflare-dns.ps1"
+    if (-not (Test-Path $CfScriptPath)) {
+        throw "No se encontro el script de Cloudflare en: $CfScriptPath"
+    }
+    $cfInitTimer = [System.Diagnostics.Stopwatch]::StartNew()
+    . $CfScriptPath
+    Write-Host "`n[0.1] Verificando acceso a Cloudflare API..." -ForegroundColor Yellow
+    $CfZoneName = Test-CloudflareAccess
+    $cfInitTimer.Stop()
+    Write-Host " -> Acceso a Cloudflare verificado (Zona: $CfZoneName) en $($cfInitTimer.Elapsed.ToString('mm\:ss\.fff'))." -ForegroundColor Green
+}
+
 $ExecutionSummary = @()
 
 foreach ($stackDef in $StackDefinitions) {
@@ -381,7 +398,38 @@ foreach ($stackDef in $StackDefinitions) {
         Ensure-ComputeKeyPair -TemplatePath $stackDef.Template
     }
 
-    $result = Deploy-CloudFormationStack -Key $stackDef.Key -StackName $stackDef.StackName -TemplatePath $stackDef.Template
+    if ($stackDef.Key -eq "loadbalancer" -and $Cloudflare -and -not $DryRun) {
+        $lbWatcherTimer = [System.Diagnostics.Stopwatch]::StartNew()
+        Write-Host " -> [Cloudflare] Iniciando job en segundo plano Start-AcmValidationWatcher..." -ForegroundColor Cyan
+        $acmJob = Start-Job -ScriptBlock {
+            param($ScriptPath, $Stack, $Logical, $Reg)
+            . $ScriptPath
+            Start-AcmValidationWatcher -StackName $Stack -LogicalId $Logical -Region $Reg
+        } -ArgumentList $CfScriptPath, $stackDef.StackName, "MiCertificadoACM", $Region
+
+        try {
+            $result = Deploy-CloudFormationStack -Key $stackDef.Key -StackName $stackDef.StackName -TemplatePath $stackDef.Template
+        } finally {
+            if ($null -ne $acmJob) {
+                Receive-Job -Job $acmJob -ErrorAction Continue | Out-Host
+                Stop-Job -Job $acmJob -ErrorAction SilentlyContinue
+                Remove-Job -Job $acmJob -Force -ErrorAction SilentlyContinue
+            }
+            $lbWatcherTimer.Stop()
+            Write-Host " -> [Cloudflare] Fase loadbalancer + ACM Watcher finalizada en $($lbWatcherTimer.Elapsed.ToString('hh\:mm\:ss'))." -ForegroundColor Cyan
+        }
+
+        $rootAliasTimer = [System.Diagnostics.Stopwatch]::StartNew()
+        $lbDns = Get-StackOutput -StackName $stackDef.StackName -OutputKey "ALBDNSName"
+        if ([string]::IsNullOrWhiteSpace($lbDns)) {
+            throw "No se pudo obtener el output 'ALBDNSName' del stack '$($stackDef.StackName)'."
+        }
+        [void](Set-CloudflareRootAlias -Target $lbDns)
+        $rootAliasTimer.Stop()
+        Write-Host " -> [Cloudflare] Alias raiz configurado hacia '$lbDns' en $($rootAliasTimer.Elapsed.ToString('mm\:ss\.fff'))." -ForegroundColor Green
+    } else {
+        $result = Deploy-CloudFormationStack -Key $stackDef.Key -StackName $stackDef.StackName -TemplatePath $stackDef.Template
+    }
 
     # Acciones posteriores al stack de storage (o antes de compute): asegurar artefactos en S3
     if ($stackDef.Key -eq "storage") {
