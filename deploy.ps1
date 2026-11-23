@@ -30,6 +30,21 @@
 
 .PARAMETER AllowReplacement
     Permite ejecutar Change Sets en stacks existentes aunque incluyan Replacement = True/Conditional o Action = Remove.
+
+.PARAMETER Cloudflare
+    Automatiza la validacion DNS del certificado ACM y la creacion del registro CNAME raiz en Cloudflare.
+
+.PARAMETER Runners
+    Automatiza la descarga, instalacion y registro de los 2 Self-Hosted Runners de GitHub Actions en la EC2 via SSM.
+
+.PARAMETER Database
+    Automatiza el export fresco de la base de desarrollo, la creacion/actualizacion del secreto en Secrets Manager y el restore en RDS via tunel SSM.
+
+.PARAMETER Pipelines
+    Automatiza el disparo secuencial de los workflows deploy.yml (backend y frontend) y la verificacion Smoke Test HTTPS.
+
+.PARAMETER Domain
+    Dominio publico para el Smoke Test HTTPS (opcional; si se usa -Cloudflare, toma automaticamente el nombre de la zona).
 #>
 
 param(
@@ -38,7 +53,12 @@ param(
     [string]$ApacheZipPath = "$env:USERPROFILE\Downloads\httpd-2.4.66-251206-Win64-VS17.zip",
     [string[]]$Stacks = @("network", "security-nat", "storage", "database", "loadbalancer", "compute", "observability"),
     [switch]$DryRun,
-    [switch]$AllowReplacement
+    [switch]$AllowReplacement,
+    [switch]$Cloudflare,
+    [switch]$Runners,
+    [switch]$Database,
+    [switch]$Pipelines,
+    [string]$Domain = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -262,6 +282,47 @@ function Deploy-CloudFormationStack {
     return "UPDATED"
 }
 
+function Ensure-ComputeKeyPair {
+    param([string]$TemplatePath)
+
+    $content = Get-Content -Path $TemplatePath -Raw
+    if ($content -match "(?m)^\s*KeyName\s*:\s*['""]?([A-Za-z0-9_.-]+)['""]?\s*$") {
+        $keyName = $Matches[1]
+    } elseif ($content -match "(?ms)KeyName\s*:.*?Default\s*:\s*['""]?([A-Za-z0-9_.-]+)['""]?\s*$") {
+        $keyName = $Matches[1]
+    } else {
+        throw "No se pudo determinar el nombre del Key Pair desde el template: $TemplatePath"
+    }
+
+    if ($DryRun) {
+        Write-Host " -> [DryRun] Se omite verificacion/creacion del Key Pair '$keyName'." -ForegroundColor Magenta
+        return
+    }
+
+    $PrevEA = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    aws ec2 describe-key-pairs --key-names $keyName --region $Region >$null 2>&1
+    $existsCode = $LASTEXITCODE
+    $ErrorActionPreference = $PrevEA
+
+    if ($existsCode -eq 0) {
+        return
+    }
+
+    $sshDir  = Join-Path $env:USERPROFILE ".ssh-gd"
+    $pemPath = Join-Path $sshDir "$keyName.pem"
+    New-Item -ItemType Directory -Path $sshDir -Force | Out-Null
+
+    Write-Host " -> Key Pair '$keyName' no existe en AWS. Creandolo y guardando llave en '$pemPath'..." -ForegroundColor Cyan
+    $keyMaterial = (aws ec2 create-key-pair --key-name $keyName --query "KeyMaterial" --output text --region $Region) | Out-String
+    if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($keyMaterial)) {
+        throw "Fallo la creacion del Key Pair '$keyName' en AWS."
+    }
+
+    [System.IO.File]::WriteAllText($pemPath, $keyMaterial, (New-Object System.Text.UTF8Encoding $false))
+    Write-Host " -> Key Pair '$keyName' creado y guardado fuera del repo en '$pemPath'." -ForegroundColor Green
+}
+
 function Publish-BootstrapArtifacts {
     param([string]$BucketName)
 
@@ -300,6 +361,53 @@ function Publish-BootstrapArtifacts {
         }
         Write-Host " -> Artefacto '$ApacheS3Key' subido exitosamente." -ForegroundColor Green
     }
+
+    # 3. Verificar si el ZIP de NSSM ya existe en S3 con head-object
+    $NssmS3Key          = "artifacts/nssm-2.24-101-g897c7ad.zip"
+    $NssmExpectedSha256 = "99F5045FFFBFFB745D67FE3A065A953C4A3D9C253B868892D9B685B0EE7D07B8"
+    $NssmChocoUrl       = "https://community.chocolatey.org/api/v2/package/nssm/2.24.101.20180116"
+
+    $PrevEA = $ErrorActionPreference
+    $ErrorActionPreference = "Continue"
+    aws s3api head-object --bucket $BucketName --key $NssmS3Key --region $Region >$null 2>&1
+    $nssmHeadExitCode = $LASTEXITCODE
+    $ErrorActionPreference = $PrevEA
+
+    if ($nssmHeadExitCode -eq 0) {
+        Write-Host " -> El artefacto '$NssmS3Key' ya existe en S3. Se omite la subida." -ForegroundColor Green
+    } else {
+        $nssmTempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("gd-nssm-" + [guid]::NewGuid().ToString("N"))
+        New-Item -ItemType Directory -Path $nssmTempDir -Force | Out-Null
+        try {
+            $nupkgZipPath    = Join-Path $nssmTempDir "nssm.2.24.101.20180116.zip"
+            $nupkgExtractDir = Join-Path $nssmTempDir "extracted"
+            $innerNssmZip    = Join-Path $nupkgExtractDir "tools\nssm-2.24-101-g897c7ad.zip"
+
+            Write-Host " -> Descargando paquete NSSM desde Chocolatey ($NssmChocoUrl)..." -ForegroundColor Cyan
+            Invoke-WebRequest -Uri $NssmChocoUrl -OutFile $nupkgZipPath -UseBasicParsing -TimeoutSec 60
+
+            Expand-Archive -Path $nupkgZipPath -DestinationPath $nupkgExtractDir -Force
+            if (-not (Test-Path -LiteralPath $innerNssmZip)) {
+                throw "No se encontro 'tools\nssm-2.24-101-g897c7ad.zip' dentro del paquete descargado de Chocolatey."
+            }
+
+            $actualNssmSha256 = (Get-FileHash -LiteralPath $innerNssmZip -Algorithm SHA256).Hash
+            if ($actualNssmSha256 -ne $NssmExpectedSha256) {
+                throw "Verificacion SHA-256 fallida para NSSM (Esperado: $NssmExpectedSha256, Actual: $actualNssmSha256). Se aborta sin subir a S3."
+            }
+
+            Write-Host " -> SHA-256 de NSSM verificado. Subiendo a s3://$BucketName/$NssmS3Key ..." -ForegroundColor Cyan
+            aws s3 cp $innerNssmZip "s3://$BucketName/$NssmS3Key" --region $Region
+            if ($LASTEXITCODE -ne 0) {
+                throw "Fallo la subida del ZIP de NSSM a s3://$BucketName/$NssmS3Key."
+            }
+            Write-Host " -> Artefacto '$NssmS3Key' subido exitosamente." -ForegroundColor Green
+        } finally {
+            if (Test-Path -LiteralPath $nssmTempDir) {
+                Remove-Item -LiteralPath $nssmTempDir -Recurse -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
 }
 
 # =====================================================================
@@ -316,6 +424,89 @@ if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($AccountId)) {
 }
 $BucketName = "infra-generacion-dorada-$AccountId"
 Write-Host " -> Cuenta AWS: $AccountId | Region: $Region | Bucket: $BucketName" -ForegroundColor Green
+
+# Preservar parametros de deploy.ps1 antes de hacer dot-source (los bloques param() de los scripts pisan $Region y $Domain)
+$DeployBoundRegion = $Region
+$DeployBoundDomain = $Domain
+
+if ($Cloudflare) {
+    $CfScriptPath = Join-Path $ScriptsDir "cloudflare-dns.ps1"
+    if (-not (Test-Path $CfScriptPath)) {
+        throw "No se encontro el script de Cloudflare en: $CfScriptPath"
+    }
+    $cfInitTimer = [System.Diagnostics.Stopwatch]::StartNew()
+    . $CfScriptPath
+    # Restaurar $Region y $Domain porque el bloque param() del script cargado por dot-source pisa las variables del ambito actual
+    $Region = $DeployBoundRegion; $Domain = $DeployBoundDomain
+    Write-Host "`n[0.1] Verificando acceso a Cloudflare API..." -ForegroundColor Yellow
+    $CfZoneName = Test-CloudflareAccess
+    $cfInitTimer.Stop()
+    Write-Host " -> Acceso a Cloudflare verificado (Zona: $CfZoneName) en $($cfInitTimer.Elapsed.ToString('mm\:ss\.fff'))." -ForegroundColor Green
+}
+
+$RunnersPhaseDuration = $null
+if ($Runners) {
+    $RunnersScriptPath = Join-Path $ScriptsDir "github-runners.ps1"
+    if (-not (Test-Path $RunnersScriptPath)) {
+        throw "No se encontro el script de GitHub Runners en: $RunnersScriptPath"
+    }
+    $ghInitTimer = [System.Diagnostics.Stopwatch]::StartNew()
+    . $RunnersScriptPath
+    # Restaurar $Region y $Domain porque el bloque param() del script cargado por dot-source pisa las variables del ambito actual
+    $Region = $DeployBoundRegion; $Domain = $DeployBoundDomain
+    Write-Host "`n[0.2] Verificando acceso y permisos admin en GitHub CLI ('gh')..." -ForegroundColor Yellow
+    [void](Test-GitHubRunnerAccess)
+    $ghInitTimer.Stop()
+    Write-Host " -> Acceso a GitHub y permisos admin verificados en $($ghInitTimer.Elapsed.ToString('mm\:ss\.fff'))." -ForegroundColor Green
+}
+
+$DbExportDuration  = $null
+$DbSecretDuration  = $null
+$DbRestoreDuration = $null
+$FreshDumpPath     = ""
+$SecretEnsured     = $false
+if ($Database) {
+    $DbScriptPath = Join-Path $ScriptsDir "database-restore.ps1"
+    if (-not (Test-Path $DbScriptPath)) {
+        throw "No se encontro el script de Base de Datos en: $DbScriptPath"
+    }
+    . $DbScriptPath
+    # Restaurar $Region y $Domain porque el bloque param() del script cargado por dot-source pisa las variables del ambito actual
+    $Region = $DeployBoundRegion; $Domain = $DeployBoundDomain
+    Write-Host "`n[0.3] Verificando prerrequisitos de Base de Datos (PostgreSQL 18+, SSM Plugin, AWS CLI)..." -ForegroundColor Yellow
+    $dbExportTimer = [System.Diagnostics.Stopwatch]::StartNew()
+    if ($DryRun) {
+        [void](Test-DatabasePrereqs -AwsRegion $Region)
+        $dbExportTimer.Stop()
+        $DbExportDuration = "00:00:00 (DRY_RUN)"
+        Write-Host " -> [DryRun] Prerrequisitos verificados en $($dbExportTimer.Elapsed.ToString('mm\:ss\.fff')) (se omite Export-DevDatabaseDump)." -ForegroundColor Magenta
+    } else {
+        [void](Test-DatabasePrereqs -AwsRegion $Region -RequireDevUrl)
+        $FreshDumpPath = Export-DevDatabaseDump
+        $dbExportTimer.Stop()
+        $DbExportDuration = $dbExportTimer.Elapsed.ToString("hh\:mm\:ss\.fff")
+        Write-Host " -> Export fresco de desarrollo completado en $DbExportDuration." -ForegroundColor Green
+    }
+}
+
+$PipelinesResult = $null
+if ($Pipelines) {
+    $PipelinesScriptPath = Join-Path $ScriptsDir "pipelines.ps1"
+    if (-not (Test-Path $PipelinesScriptPath)) {
+        throw "No se encontro el script de Pipelines en: $PipelinesScriptPath"
+    }
+    $pipeInitTimer = [System.Diagnostics.Stopwatch]::StartNew()
+    . $PipelinesScriptPath
+    # Restaurar $Region y $Domain porque el bloque param() del script cargado por dot-source pisa las variables del ambito actual
+    $Region = $DeployBoundRegion; $Domain = $DeployBoundDomain
+    Write-Host "`n[0.4] Verificando acceso a GitHub y disparador 'workflow_dispatch' en deploy.yml (main)..." -ForegroundColor Yellow
+    [void](Test-PipelinesAccess)
+    $pipeInitTimer.Stop()
+    Write-Host " -> Workflows deploy.yml (main) verificados en $($pipeInitTimer.Elapsed.ToString('mm\:ss\.fff'))." -ForegroundColor Green
+    if (-not $Runners) {
+        Write-Host " -> [AVISO] Se activo -Pipelines sin -Runners: los self-hosted runners deben estar ya en linea en la EC2." -ForegroundColor Yellow
+    }
+}
 
 $ExecutionSummary = @()
 
@@ -336,11 +527,72 @@ foreach ($stackDef in $StackDefinitions) {
         Write-Host " [i] Nota: loadbalancer.yaml gestiona MiCertificadoACM. Si el certificado aun no esta validado, CloudFormation esperara el CNAME en Cloudflare." -ForegroundColor Magenta
     }
 
-    $result = Deploy-CloudFormationStack -Key $stackDef.Key -StackName $stackDef.StackName -TemplatePath $stackDef.Template
+    if ($stackDef.Key -eq "compute") {
+        if ($Database -and -not $SecretEnsured) {
+            if ($DryRun) {
+                Write-Host " -> [DryRun] Se omite Ensure-DeploymentSecret antes de compute." -ForegroundColor Magenta
+                $DbSecretDuration = "00:00:00 (DRY_RUN)"
+            } else {
+                $secTimer = [System.Diagnostics.Stopwatch]::StartNew()
+                [void](Ensure-DeploymentSecret -AwsRegion $Region)
+                $secTimer.Stop()
+                $DbSecretDuration = $secTimer.Elapsed.ToString("hh\:mm\:ss\.fff")
+            }
+            $SecretEnsured = $true
+        }
+        Ensure-ComputeKeyPair -TemplatePath $stackDef.Template
+    }
+
+    if ($stackDef.Key -eq "loadbalancer" -and $Cloudflare -and -not $DryRun) {
+        $lbWatcherTimer = [System.Diagnostics.Stopwatch]::StartNew()
+        Write-Host " -> [Cloudflare] Iniciando job en segundo plano Start-AcmValidationWatcher..." -ForegroundColor Cyan
+        $acmJob = Start-Job -ScriptBlock {
+            param($ScriptPath, $Stack, $Logical, $Reg)
+            . $ScriptPath
+            Start-AcmValidationWatcher -StackName $Stack -LogicalId $Logical -Region $Reg
+        } -ArgumentList $CfScriptPath, $stackDef.StackName, "MiCertificadoACM", $Region
+
+        try {
+            $result = Deploy-CloudFormationStack -Key $stackDef.Key -StackName $stackDef.StackName -TemplatePath $stackDef.Template
+        } finally {
+            if ($null -ne $acmJob) {
+                Receive-Job -Job $acmJob -ErrorAction Continue | Out-Host
+                Stop-Job -Job $acmJob -ErrorAction SilentlyContinue
+                Remove-Job -Job $acmJob -Force -ErrorAction SilentlyContinue
+            }
+            $lbWatcherTimer.Stop()
+            Write-Host " -> [Cloudflare] Fase loadbalancer + ACM Watcher finalizada en $($lbWatcherTimer.Elapsed.ToString('hh\:mm\:ss'))." -ForegroundColor Cyan
+        }
+
+        $rootAliasTimer = [System.Diagnostics.Stopwatch]::StartNew()
+        $lbDns = Get-StackOutput -StackName $stackDef.StackName -OutputKey "ALBDNSName"
+        if ([string]::IsNullOrWhiteSpace($lbDns)) {
+            throw "No se pudo obtener el output 'ALBDNSName' del stack '$($stackDef.StackName)'."
+        }
+        [void](Set-CloudflareRootAlias -Target $lbDns)
+        $rootAliasTimer.Stop()
+        Write-Host " -> [Cloudflare] Alias raiz configurado hacia '$lbDns' en $($rootAliasTimer.Elapsed.ToString('mm\:ss\.fff'))." -ForegroundColor Green
+    } else {
+        $result = Deploy-CloudFormationStack -Key $stackDef.Key -StackName $stackDef.StackName -TemplatePath $stackDef.Template
+    }
 
     # Acciones posteriores al stack de storage (o antes de compute): asegurar artefactos en S3
     if ($stackDef.Key -eq "storage") {
         Publish-BootstrapArtifacts -BucketName $BucketName
+    }
+
+    # Accion justo despues del stack database y antes de compute con -Database: crear/actualizar secreto en Secrets Manager
+    if ($stackDef.Key -eq "database" -and $Database -and -not $SecretEnsured) {
+        if ($DryRun) {
+            Write-Host " -> [DryRun] Se omite Ensure-DeploymentSecret tras database." -ForegroundColor Magenta
+            $DbSecretDuration = "00:00:00 (DRY_RUN)"
+        } else {
+            $secTimer = [System.Diagnostics.Stopwatch]::StartNew()
+            [void](Ensure-DeploymentSecret -AwsRegion $Region)
+            $secTimer.Stop()
+            $DbSecretDuration = $secTimer.Elapsed.ToString("hh\:mm\:ss\.fff")
+        }
+        $SecretEnsured = $true
     }
 
     # Si el usuario filtro solo 'compute' sin 'storage', asegurar igualmente que los artefactos esten en S3 antes de compute
@@ -353,11 +605,47 @@ foreach ($stackDef in $StackDefinitions) {
         $tgArn  = Get-StackOutput -StackName "balanceador-generacion-dorada" -OutputKey "AppTargetGroupArn"
         $instId = Get-StackOutput -StackName "computo-generacion-dorada" -OutputKey "InstanceId"
         if ($tgArn -and $instId) {
-            aws elbv2 register-targets --target-group-arn $tgArn --targets Id=$instId,Port=80 --region $Region
+            aws elbv2 register-targets --target-group-arn $tgArn --targets "Id=$instId,Port=80" --region $Region
             if ($LASTEXITCODE -ne 0) {
                 throw "Fallo el registro de la instancia '$instId' en el Target Group '$tgArn'."
             }
             Write-Host " -> Instancia EC2 ($instId) registrada en el Target Group (Puerto 80)." -ForegroundColor Green
+        }
+    }
+
+    # Accion posterior a compute con -Database: abrir tunel SSM y restaurar dump en la RDS nueva
+    if ($stackDef.Key -eq "compute" -and $Database) {
+        if ($DryRun) {
+            Write-Host " -> [DryRun] Se omite Invoke-DatabaseBootstrap (tunel SSM y pg_restore)." -ForegroundColor Magenta
+            $DbRestoreDuration = "00:00:00 (DRY_RUN)"
+        } else {
+            $dbRestTimer = [System.Diagnostics.Stopwatch]::StartNew()
+            $dbInstId = Get-StackOutput -StackName $stackDef.StackName -OutputKey "InstanceId"
+            if ([string]::IsNullOrWhiteSpace($dbInstId)) {
+                throw "No se pudo obtener el output 'InstanceId' del stack '$($stackDef.StackName)' para abrir el tunel SSM."
+            }
+            [void](Invoke-DatabaseBootstrap -TargetInstanceId $dbInstId -TargetDumpPath $FreshDumpPath -AwsRegion $Region)
+            $dbRestTimer.Stop()
+            $DbRestoreDuration = $dbRestTimer.Elapsed.ToString("hh\:mm\:ss\.fff")
+            Write-Host " -> [Database] Fase Invoke-DatabaseBootstrap completada en $DbRestoreDuration." -ForegroundColor Green
+        }
+    }
+
+    # Accion posterior a compute con -Runners: registrar los 2 Self-Hosted Runners de GitHub Actions via SSM
+    if ($stackDef.Key -eq "compute" -and $Runners) {
+        if ($DryRun) {
+            Write-Host " -> [DryRun] Se omite el registro de GitHub Actions Runners en la EC2 (acceso ya validado)." -ForegroundColor Magenta
+            $RunnersPhaseDuration = "00:00:00 (DRY_RUN)"
+        } else {
+            $runnersPhaseTimer = [System.Diagnostics.Stopwatch]::StartNew()
+            $runnerInstId = Get-StackOutput -StackName $stackDef.StackName -OutputKey "InstanceId"
+            if ([string]::IsNullOrWhiteSpace($runnerInstId)) {
+                throw "No se pudo obtener el output 'InstanceId' del stack '$($stackDef.StackName)' para registrar los runners."
+            }
+            [void](Register-AllRunners -TargetInstanceId $runnerInstId -AwsRegion $Region)
+            $runnersPhaseTimer.Stop()
+            $RunnersPhaseDuration = $runnersPhaseTimer.Elapsed.ToString("hh\:mm\:ss\.fff")
+            Write-Host " -> [Runners] Fase completa de registro de runners finalizada en $RunnersPhaseDuration." -ForegroundColor Green
         }
     }
 
@@ -366,6 +654,30 @@ foreach ($stackDef in $StackDefinitions) {
         Clave     = $stackDef.Key
         StackName = $stackDef.StackName
         Resultado = $result
+    }
+}
+
+# Accion final post-stacks con -Pipelines: disparar workflows deploy.yml (backend y frontend) y ejecutar Smoke Test HTTPS
+if ($Pipelines) {
+    $effectiveDomain = if (-not [string]::IsNullOrWhiteSpace($Domain)) {
+        $Domain.Trim()
+    } elseif ($Cloudflare -and (-not [string]::IsNullOrWhiteSpace($CfZoneName))) {
+        $CfZoneName.Trim()
+    } else {
+        ""
+    }
+
+    Write-Host "`n[pipelines] Iniciando fase de despliegue de aplicaciones y Smoke Test..." -ForegroundColor Yellow
+    if ($DryRun) {
+        Write-Host " -> [DryRun] Se omite Invoke-AllPipelines (workflows deploy.yml ya validados; Dominio efectivo: '$(if ($effectiveDomain) { $effectiveDomain } else { '<ninguno>' })')." -ForegroundColor Magenta
+        $PipelinesResult = [PSCustomObject]@{
+            BackendDuration  = "00:00:00 (DRY_RUN)"
+            FrontendDuration = "00:00:00 (DRY_RUN)"
+            SmokeDuration    = "00:00:00 (DRY_RUN)"
+            TotalDuration    = "00:00:00 (DRY_RUN)"
+        }
+    } else {
+        $PipelinesResult = Invoke-AllPipelines -TargetDomain $effectiveDomain
     }
 }
 
@@ -394,6 +706,25 @@ $FinalTable = foreach ($row in $ExecutionSummary) {
 }
 
 $FinalTable | Format-Table -AutoSize | Out-Host
+
+if ($null -ne $DbExportDuration) {
+    Write-Host " Fase DB Export      : $DbExportDuration" -ForegroundColor Green
+}
+if ($null -ne $DbSecretDuration) {
+    Write-Host " Fase DB Secret      : $DbSecretDuration" -ForegroundColor Green
+}
+if ($null -ne $DbRestoreDuration) {
+    Write-Host " Fase DB Restore     : $DbRestoreDuration" -ForegroundColor Green
+}
+if ($null -ne $RunnersPhaseDuration) {
+    Write-Host " Fase GitHub Runners : $RunnersPhaseDuration" -ForegroundColor Green
+}
+if ($null -ne $PipelinesResult) {
+    Write-Host " Pipeline Backend    : $($PipelinesResult.BackendDuration)" -ForegroundColor Green
+    Write-Host " Pipeline Frontend   : $($PipelinesResult.FrontendDuration)" -ForegroundColor Green
+    Write-Host " Smoke Test HTTPS    : $($PipelinesResult.SmokeDuration)" -ForegroundColor Green
+    Write-Host " Fase Pipelines Total: $($PipelinesResult.TotalDuration)" -ForegroundColor Green
+}
 
 $AlbDns = Get-StackOutput -StackName "balanceador-generacion-dorada" -OutputKey "ALBDNSName"
 if ($AlbDns) {
