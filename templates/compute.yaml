@@ -64,7 +64,7 @@ Resources:
             # 2. Registrar dinamicamente esta instancia EC2 en el Target Group del ALB (Puerto 80)
             $Token = Invoke-RestMethod -Headers @{"X-aws-ec2-metadata-token-ttl-seconds" = "21600"} -Method PUT -Uri "http://169.254.169.254/latest/api/token"
             $InstanceId = Invoke-RestMethod -Headers @{"X-aws-ec2-metadata-token" = $Token} -Method GET -Uri "http://169.254.169.254/latest/meta-data/instance-id"
-            aws elbv2 register-targets --target-group-arn "${TargetGroupArn}" --targets Id=$InstanceId,Port=80 --region us-east-1
+            aws elbv2 register-targets --target-group-arn "${TargetGroupArn}" --targets "Id=$InstanceId,Port=80" --region us-east-1
 
             # 3. Descargar setup-server.ps1 desde el Bucket S3 y ejecutarlo pasando -BucketName
             aws s3 cp "s3://${BucketName}/setup-server.ps1" "C:\setup-server.ps1"

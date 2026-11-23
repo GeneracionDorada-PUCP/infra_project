@@ -284,13 +284,36 @@ Write-Host "`n[6/7] Descargando NSSM y configurando el servicio NodeBackend..." 
 $NssmZipPath = Join-Path $TempDir "nssm.zip"
 $NssmExePath = Join-Path $NssmDir "nssm.exe"
 
-# Descargar NSSM 2.24 (con fallback a espejo en GitHub si nssm.cc tarda en responder)
-try {
-    Invoke-WebRequest -Uri "https://nssm.cc/release/nssm-2.24.zip" -OutFile $NssmZipPath -UseBasicParsing -TimeoutSec 30
-} catch {
-    Write-Host " -> Usando espejo alternativo para NSSM..."
-    Invoke-WebRequest -Uri "https://github.com/kirillkovalenko/nssm/releases/download/2.24/nssm-2.24.zip" -OutFile $NssmZipPath -UseBasicParsing
+# Descargar NSSM 2.24-101-g897c7ad desde nuestro Bucket S3 (con fallback a nssm.cc/ci) y verificar SHA-256
+$NssmS3Path         = "s3://$BucketName/artifacts/nssm-2.24-101-g897c7ad.zip"
+$NssmExpectedSha256 = "99F5045FFFBFFB745D67FE3A065A953C4A3D9C253B868892D9B685B0EE7D07B8"
+
+if (Test-Path $NssmZipPath) {
+    Remove-Item -Path $NssmZipPath -Force -ErrorAction SilentlyContinue
 }
+
+Write-Host " -> Descargando NSSM desde S3: $NssmS3Path ..."
+$PrevErrorAction = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+aws s3 cp $NssmS3Path $NssmZipPath
+$NssmS3ExitCode = $LASTEXITCODE
+$ErrorActionPreference = $PrevErrorAction
+
+if ($NssmS3ExitCode -ne 0 -or -not (Test-Path $NssmZipPath)) {
+    Write-Host " -> No se pudo descargar NSSM desde S3. Intentando respaldo directo en nssm.cc..." -ForegroundColor Yellow
+    Invoke-WebRequest -Uri "https://nssm.cc/ci/nssm-2.24-101-g897c7ad.zip" -OutFile $NssmZipPath -UseBasicParsing -TimeoutSec 30
+}
+
+if (-not (Test-Path $NssmZipPath)) {
+    throw "Error critico: No se pudo descargar el archivo ZIP de NSSM desde $NssmS3Path ni desde nssm.cc."
+}
+
+$NssmActualSha256 = (Get-FileHash -Path $NssmZipPath -Algorithm SHA256).Hash
+if ($NssmActualSha256 -ne $NssmExpectedSha256) {
+    Remove-Item -Path $NssmZipPath -Force -ErrorAction SilentlyContinue
+    throw "Error critico: El hash SHA-256 de NSSM no coincide (Esperado: $NssmExpectedSha256, Actual: $NssmActualSha256)."
+}
+Write-Host " -> Archivo ZIP de NSSM descargado y verificado (SHA-256 OK)." -ForegroundColor Green
 
 $NssmExtractDir = Join-Path $TempDir "nssm_extracted"
 Expand-Archive -Path $NssmZipPath -DestinationPath $NssmExtractDir -Force
